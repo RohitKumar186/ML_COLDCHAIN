@@ -1,731 +1,365 @@
+
 import { Router } from "express";
+import { timingSafeEqual } from "node:crypto";
 import pool from "../db/pool.js";
 
 const router = Router();
 
+const DEVICE_CODE =
+  process.env.DEVICE_CODE || "VFR-2/8-Unit-A";
+
+const ESP32_DEVICE_TOKEN =
+  process.env.ESP32_DEVICE_TOKEN || "";
+
 const ML_URL =
-  "https://cold-chain-ml.onrender.com/predict";
+  process.env.ML_URL || "http://127.0.0.1:5000/predict";
 
-// =========================================================
-// ML STATE
-// =========================================================
+// Verify ESP32 bearer token
+function isAuthenticatedDevice(req) {
+  const authorization = req.get("Authorization") || "";
+  const match = authorization.match(/^Bearer\s+(.+)$/i);
 
-// Latest successful ML prediction
-let lastMLPrediction = null;
-
-// Prevent multiple ML requests at the same time
-let mlPredictionRunning = false;
-
-
-// =========================================================
-// SAFETY CONTROLLER
-//
-// Target temperature: 2°C - 12°C
-//
-// > 12°C  -> Level 2
-// < 2°C   -> Level 0
-// 2-12°C  -> ML decision
-// =========================================================
-
-function getSafetyCoolingLevel(insideTemp) {
-
-  if (insideTemp > 12) {
-    return 2;
+  if (!match || !ESP32_DEVICE_TOKEN) {
+    return false;
   }
 
-  if (insideTemp < 2) {
-    return 0;
+  const suppliedToken = Buffer.from(match[1]);
+  const expectedToken = Buffer.from(ESP32_DEVICE_TOKEN);
+
+  if (suppliedToken.length !== expectedToken.length) {
+    return false;
   }
 
-  return null;
+  return timingSafeEqual(suppliedToken, expectedToken);
 }
 
-
-// =========================================================
-// BACKGROUND ML PREDICTION
-//
-// IMPORTANT:
-// This function DOES NOT block ESP32 request.
-// =========================================================
-
-async function runMLPrediction(
-  insideTemp,
-  outsideTemp,
-  history
-) {
-
-  if (mlPredictionRunning) {
-
-    console.log(
-      "[ML] Prediction already running. Skipping duplicate request."
-    );
-
-    return;
-  }
-
-  mlPredictionRunning = true;
-
-  try {
-
-    console.log(
-      "[ML] Starting background prediction..."
-    );
-
-
-    const mlResponse =
-      await fetch(
-        ML_URL,
-        {
-          method: "POST",
-
-          headers: {
-            "Content-Type":
-              "application/json"
-          },
-
-          body: JSON.stringify({
-
-            inside_temperature:
-              insideTemp,
-
-            outside_temperature:
-              outsideTemp,
-
-            history
-
-          })
-        }
-      );
-
-
-    if (!mlResponse.ok) {
-
-      throw new Error(
-        `ML API returned ${mlResponse.status}`
-      );
-    }
-
-
-    const prediction =
-      await mlResponse.json();
-
-
-    if (
-      prediction &&
-      typeof prediction === "object"
-    ) {
-
-      lastMLPrediction =
-        prediction;
-
-
-      console.log(
-        "[ML] Background prediction updated:",
-        {
-          cooling_level:
-            prediction.cooling_level,
-
-          trend:
-            prediction.trend,
-
-          future_points:
-            Array.isArray(
-              prediction.future_temperatures
-            )
-              ? prediction.future_temperatures.length
-              : 0
-        }
-      );
-    }
-
-  } catch (error) {
-
-    console.error(
-      "[ML] Background prediction failed:",
-      error.message
-    );
-
-  } finally {
-
-    mlPredictionRunning = false;
-
-  }
-}
-
-
-// =========================================================
 // POST /api/esp32
-// =========================================================
-
+// ESP32 -> Node.js -> Flask -> PostgreSQL
 router.post("/", async (req, res) => {
-
   try {
+    // 1. Authenticate device
+    const authorization = req.get("Authorization") || "";
+    const hasAuthorization = authorization.length > 0;
 
+    if (hasAuthorization && !ESP32_DEVICE_TOKEN) {
+      return res.status(503).json({
+        success: false,
+        error: "Device authentication is not configured on the server.",
+      });
+    }
+
+    const authenticated = isAuthenticatedDevice(req);
+
+    if (hasAuthorization && !authenticated) {
+      return res.status(401).json({
+        success: false,
+        error: "Invalid ESP32 device authentication token.",
+      });
+    }
+
+    const dataSource = authenticated ? "VERIFIED" : "SIMULATED";
+    const sourceVerified = authenticated;
+
+    // 2. Read sensor data
     const {
       inside_temperature,
-      outside_temperature,
-      humidity,
-      voltage,
-      power_present
+      outside_temperature = null,
+      humidity = null,
+      voltage = null,
+      power_present = true,
+      door_open = null,
     } = req.body || {};
 
-
-    // =====================================================
-    // VALIDATION
-    // =====================================================
-
     if (
-      inside_temperature == null ||
-      outside_temperature == null ||
-      voltage == null ||
-      power_present == null
+      inside_temperature === null ||
+      inside_temperature === undefined ||
+      !Number.isFinite(Number(inside_temperature))
     ) {
-
       return res.status(400).json({
-        error:
-          "Missing required sensor data"
+        success: false,
+        error: "A valid inside temperature is required.",
       });
-
     }
 
-
-    const insideTemp =
-      Number(
-        inside_temperature
-      );
-
+    const insideTemp = Number(inside_temperature);
 
     const outsideTemp =
-      Number(
-        outside_temperature
-      );
+      outside_temperature == null
+        ? null
+        : Number(outside_temperature);
 
+    const humidityValue =
+      humidity == null ? null : Number(humidity);
 
     const voltageValue =
-      Number(
-        voltage
-      );
-
-
-    const powerPresent =
-      Boolean(
-        power_present
-      );
-
+      voltage == null ? null : Number(voltage);
 
     if (
-      !Number.isFinite(insideTemp) ||
-      !Number.isFinite(outsideTemp) ||
-      !Number.isFinite(voltageValue)
+      (outsideTemp !== null && !Number.isFinite(outsideTemp)) ||
+      (humidityValue !== null &&
+        (!Number.isFinite(humidityValue) ||
+          humidityValue < 0 ||
+          humidityValue > 100)) ||
+      (voltageValue !== null && !Number.isFinite(voltageValue))
     ) {
-
       return res.status(400).json({
-        error:
-          "Invalid sensor values"
+        success: false,
+        error: "Invalid outside temperature, humidity, or voltage.",
       });
-
     }
 
+    if (typeof power_present !== "boolean") {
+      return res.status(400).json({
+        success: false,
+        error: "power_present must be a boolean.",
+      });
+    }
 
-    // =====================================================
-    // MODE
-    // =====================================================
+    if (
+      door_open !== null &&
+      typeof door_open !== "boolean"
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: "door_open must be true, false, or null.",
+      });
+    }
 
-    const mode =
-      insideTemp > 12
-        ? "PRE_COOLING"
-        : "ML_CONTROL";
-
-
-    // =====================================================
-    // SAVE SENSOR DATA FIRST
-    // =====================================================
-
-    const initialCooling =
-      insideTemp > 12;
-
-
-    const insertResult =
-      await pool.query(
-        `
-        INSERT INTO sensor_readings
-        (
-          temperature,
-          outside_temperature,
-          voltage,
-          door_open,
-          cooling_on,
-          device_connected,
-          recorded_at
-        )
-        VALUES
-        (
-          $1,
-          $2,
-          $3,
-          false,
-          $4,
-          $5,
-          NOW()
-        )
-        RETURNING id, recorded_at
-        `,
-        [
-          insideTemp,
-          outsideTemp,
-          voltageValue,
-          initialCooling,
-          true
-        ]
-      );
-
-
-    console.log(
-      "[ESP32] Sensor reading saved:",
-      insertResult.rows[0]
+    // 3. Find active session and selected vaccine
+    const sessionResult = await pool.query(
+      `SELECT
+         s.id AS session_id,
+         d.id AS device_id,
+         d.device_code,
+         v.id AS vaccine_id,
+         v.name AS vaccine_name,
+         v.min_temperature_c,
+         v.max_temperature_c
+       FROM monitoring_sessions s
+       JOIN devices d ON d.id = s.device_id
+       JOIN vaccine_profiles v ON v.id = s.vaccine_id
+       WHERE d.device_code = $1
+         AND s.status = 'active'
+         AND d.is_active = TRUE
+       LIMIT 1`,
+      [DEVICE_CODE]
     );
 
-
-    // =====================================================
-    // SAFETY LEVEL
-    // =====================================================
-
-    const safetyLevel =
-      getSafetyCoolingLevel(
-        insideTemp
-      );
-
-
-    // =====================================================
-    // CURRENT COOLING LEVEL
-    // =====================================================
-
-    let coolingLevel;
-
-
-    // -----------------------------------------------------
-    // HARD SAFETY
-    // -----------------------------------------------------
-
-    if (
-      safetyLevel !== null
-    ) {
-
-      coolingLevel =
-        safetyLevel;
-
+    if (!sessionResult.rowCount) {
+      return res.status(409).json({
+        success: false,
+        error:
+          "No active monitoring session found. Start a vaccine session first.",
+      });
     }
 
+    const session = sessionResult.rows[0];
 
-    // -----------------------------------------------------
-    // SAFE RANGE: USE LAST ML RESULT
-    // -----------------------------------------------------
+    const minTemp = Number(session.min_temperature_c);
+    const maxTemp = Number(session.max_temperature_c);
 
-    else if (
-      lastMLPrediction &&
-      lastMLPrediction.cooling_level != null
-    ) {
+    // 4. Safety fallback calculation
+    let safetyLevel;
+    let alert = null;
 
-      const mlLevel =
-        Number(
-          lastMLPrediction.cooling_level
-        );
-
-
-      if (
-        [0, 1, 2].includes(
-          mlLevel
-        )
-      ) {
-
-        coolingLevel =
-          mlLevel;
-
-      } else {
-
-        coolingLevel =
-          0;
-
-      }
-
+    if (insideTemp > maxTemp) {
+      safetyLevel = 2;
+      alert = "TEMPERATURE_ABOVE_RANGE";
+    } else if (insideTemp < minTemp) {
+      safetyLevel = 0;
+      alert = "TEMPERATURE_BELOW_RANGE";
+    } else {
+      safetyLevel = 1;
     }
 
-
-    // -----------------------------------------------------
-    // NO ML RESULT YET
-    // -----------------------------------------------------
-
-    else {
-
-      coolingLevel =
-        0;
-
-    }
-
-
-    // =====================================================
-    // FINAL SAFETY OVERRIDES
-    // =====================================================
-
-    if (
-      insideTemp > 12
-    ) {
-
-      coolingLevel =
-        2;
-
-    }
-
-
-    if (
-      insideTemp < 2
-    ) {
-
-      coolingLevel =
-        0;
-
-    }
-
-
-    // =====================================================
-    // CURRENT STATUS
-    // =====================================================
-
-    const coolingOn =
-      coolingLevel > 0;
-
-
-    const coolingDecision =
-      coolingOn
-        ? "ON"
-        : "OFF";
-
-
-    // =====================================================
-    // ML HISTORY
-    //
-    // Fetch history for background ML.
-    // ESP32 response does NOT wait for ML.
-    // =====================================================
-
-    let history = [];
-
+    // 5. Send sensor data to Flask API
+    let coolingLevel = safetyLevel;
+    let controlMode = "SAFETY";
+    let mlStatus = "UNAVAILABLE";
+    let mlDecision = null;
+    let mlError = null;
 
     try {
+      const vaccineName = String(session.vaccine_name)
+        .toUpperCase()
+        .replace(/\s+/g, "_");
 
-      const historyResult =
-        await pool.query(
-          `
-          SELECT
-            id,
-            recorded_at AS timestamp,
-            temperature AS inside_temp,
-            outside_temperature AS outside_temp,
-            cooling_on
-          FROM sensor_readings
-          WHERE
-            temperature IS NOT NULL
-            AND outside_temperature IS NOT NULL
-          ORDER BY
-            recorded_at ASC,
-            id ASC
-          `
+      const mlResponse = await fetch(ML_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          vaccine: vaccineName,
+          session_id: Number(session.session_id),
+          inside_temperature: insideTemp,
+          outside_temperature: outsideTemp,
+          history: [],
+        }),
+        signal: AbortSignal.timeout(5000),
+      });
+
+      if (!mlResponse.ok) {
+        throw new Error(
+          `Flask returned HTTP ${mlResponse.status}`
         );
+      }
 
+      mlDecision = await mlResponse.json();
 
-      history =
-        historyResult.rows.map(
-          (row) => ({
-
-            timestamp:
-              row.timestamp,
-
-            inside_temp:
-              Number(
-                row.inside_temp
-              ),
-
-            outside_temp:
-              Number(
-                row.outside_temp
-              ),
-
-            mode:
-              Number(
-                row.inside_temp
-              ) > 12
-                ? "PRE_COOLING"
-                : "ML_CONTROL",
-
-            cooling_level:
-              Number(
-                row.cooling_on
-              )
-                ? 1
-                : 0
-
-          })
-        );
-
-    } catch (historyError) {
-
-      console.error(
-        "[ESP32] History query failed:",
-        historyError.message
+      const predictedLevel = Number(
+        mlDecision.cooling_level
       );
 
+      if (
+        mlDecision.success !== true ||
+        !Number.isInteger(predictedLevel) ||
+        predictedLevel < 0 ||
+        predictedLevel > 2
+      ) {
+        throw new Error(
+          "Invalid cooling decision received from Flask"
+        );
+      }
+
+      // Accept Flask decision for normal operation.
+      coolingLevel = predictedLevel;
+      controlMode = "ML_CONTROL";
+      mlStatus = "SUCCESS";
+
+      // Enforce temperature safety limits.
+      if (insideTemp > maxTemp) {
+        coolingLevel = 2;
+        alert = "TEMPERATURE_ABOVE_RANGE";
+      } else if (insideTemp < minTemp) {
+        coolingLevel = 0;
+        alert = "TEMPERATURE_BELOW_RANGE";
+      }
+
+    } catch (error) {
+      console.error("[ML] Flask API error:", error.message);
+
+      mlError = error.message;
+      coolingLevel = safetyLevel;
+      controlMode = "SAFETY";
+      mlStatus = "FALLBACK";
     }
 
+    // 6. Save sensor reading in PostgreSQL
+    const insertResult = await pool.query(
+      `INSERT INTO sensor_readings (
+         session_id,
+         device_id,
+         inside_temperature,
+         outside_temperature,
+         outside_humidity,
+         voltage,
+         door_open,
+         cooling_level,
+         control_mode,
+         device_connected,
+         sensor_status,
+         raw_payload,
+         recorded_at,
+         data_source,
+         source_verified
+       )
+       VALUES (
+         $1, $2, $3, $4, $5, $6, $7, $8, $9,
+         $10, $11::jsonb, $12::jsonb, NOW(), $13, $14
+       )
+       RETURNING id, recorded_at`,
+      [
+        session.session_id,
+        session.device_id,
+        insideTemp,
+        outsideTemp,
+        humidityValue,
+        voltageValue,
+        door_open,
+        coolingLevel,
+        controlMode,
+        authenticated,
 
-    // =====================================================
-    // START ML IN BACKGROUND
-    //
-    // DO NOT await this.
-    // =====================================================
+        JSON.stringify({
+          inside_temperature: true,
+          outside_temperature: outsideTemp !== null,
+          humidity: humidityValue !== null,
+          voltage: voltageValue !== null,
+          door: door_open !== null,
+          power_present,
+          data_source: dataSource,
+          source_verified: sourceVerified,
+        }),
 
-    runMLPrediction(
-      insideTemp,
-      outsideTemp,
-      history
+        JSON.stringify(req.body),
+        dataSource,
+        sourceVerified,
+      ]
     );
 
+    const savedReading = insertResult.rows[0];
 
-    // =====================================================
-    // GET LAST ML INFORMATION
-    // =====================================================
+    // 7. Backend logs
+    console.log("[ESP32] Reading saved:", {
+      readingId: savedReading.id,
+      sessionId: session.session_id,
+      vaccine: session.vaccine_name,
+      dataSource,
+      sourceVerified,
+      insideTemperature: insideTemp,
+      requestedCoolingLevel: coolingLevel,
+      controlMode,
+      mlStatus,
+    });
 
-    const futureTemperatures =
-      lastMLPrediction &&
-      Array.isArray(
-        lastMLPrediction.future_temperatures
-      )
-        ? lastMLPrediction.future_temperatures
-            .map(Number)
-            .filter(
-              Number.isFinite
-            )
-        : [];
-
-
-    const trend =
-      lastMLPrediction?.trend ||
-      "STABLE";
-
-
-    // =====================================================
-    // RISK
-    // =====================================================
-
-    let risk;
-
-
-    if (
+    // 8. Return response
+    const coolingDecision =
       coolingLevel === 2
-    ) {
+        ? "HIGH"
+        : coolingLevel === 1
+          ? "LOW"
+          : "OFF";
 
-      risk =
-        "high";
+    return res.status(201).json({
+      success: true,
+      message: "Sensor reading saved successfully.",
 
-    } else if (
-      coolingLevel === 1
-    ) {
+      reading_id: savedReading.id,
+      session_id: session.session_id,
+      vaccine: session.vaccine_name,
 
-      risk =
-        "medium";
+      inside_temperature: insideTemp,
+      outside_temperature: outsideTemp,
+      humidity: humidityValue,
+      voltage: voltageValue,
+      power_present,
 
-    } else {
+      cooling_level: coolingLevel,
+      cooling_decision: coolingDecision,
 
-      risk =
-        "low";
+      control_mode: controlMode,
+      ml_status: mlStatus,
+      ml_error: mlError,
 
-    }
+      data_source: dataSource,
+      source_verified: sourceVerified,
+      device_connected: authenticated,
 
+      alert,
+      pwm_duty_cycle: null,
 
-    // =====================================================
-    // PREDICTION STATUS
-    // =====================================================
-
-    const predictionStatus =
-      lastMLPrediction
-        ? "ACTIVE"
-        : "WAITING_FOR_ML";
-
-
-    // =====================================================
-    // IMMEDIATE ESP32 RESPONSE
-    //
-    // ESP32 DOES NOT WAIT FOR ML.
-    // =====================================================
-
-    return res.json({
-
-      success:
-        true,
-
-      inside_temperature:
-        insideTemp,
-
-      outside_temperature:
-        outsideTemp,
-
-      humidity:
-        humidity ?? null,
-
-      voltage:
-        voltageValue,
-
-      power_present:
-        powerPresent,
-
-      device_connected:
-        true,
-
-      mode:
-        lastMLPrediction?.mode ||
-        mode,
-
-      prediction_status:
-        predictionStatus,
-
-      cooling_level:
-        coolingLevel,
-
-      cooling_decision:
-        coolingDecision,
-
-      peltier:
-        coolingOn
-          ? "ON"
-          : "OFF",
-
-      fan:
-        coolingOn
-          ? "ON"
-          : "OFF",
-
-      trend,
-
-      risk,
-
-      future_temperatures:
-        futureTemperatures,
-
-      history_count:
-        history.length,
-
-      timestamp:
-        insertResult.rows[0]
-          .recorded_at
-
+      timestamp: savedReading.recorded_at,
     });
 
   } catch (error) {
+    console.error("[ESP32] API error:", error);
 
-    console.error(
-      "[ESP32] API error:",
-      error.message
-    );
-
-
-    // =====================================================
-    // EMERGENCY RESPONSE
-    // =====================================================
-
-    const insideTemp =
-      Number(
-        req.body?.inside_temperature
-      );
-
-
-    let emergencyLevel =
-      0;
-
-
-    if (
-      Number.isFinite(
-        insideTemp
-      )
-    ) {
-
-      if (
-        insideTemp > 12
-      ) {
-
-        emergencyLevel =
-          2;
-
-      } else if (
-        insideTemp < 2
-      ) {
-
-        emergencyLevel =
-          0;
-
-      } else if (
-        lastMLPrediction &&
-        [0, 1, 2].includes(
-          Number(
-            lastMLPrediction.cooling_level
-          )
-        )
-      ) {
-
-        emergencyLevel =
-          Number(
-            lastMLPrediction.cooling_level
-          );
-
-      }
-
-    }
-
-
-    return res.json({
-
-      success:
-        true,
-
-      inside_temperature:
-        Number.isFinite(
-          insideTemp
-        )
-          ? insideTemp
-          : null,
-
-      prediction_status:
-        "SAFETY_FALLBACK",
-
-      cooling_level:
-        emergencyLevel,
-
-      cooling_decision:
-        emergencyLevel > 0
-          ? "ON"
-          : "OFF",
-
-      peltier:
-        emergencyLevel > 0
-          ? "ON"
-          : "OFF",
-
-      fan:
-        emergencyLevel > 0
-          ? "ON"
-          : "OFF",
-
-      trend:
-        "UNKNOWN",
-
-      risk:
-        emergencyLevel === 2
-          ? "high"
-          : "low"
-
+    return res.status(500).json({
+      success: false,
+      error: "Unable to process ESP32 sensor data.",
     });
-
   }
-
 });
-
 
 export default router;

@@ -1,155 +1,195 @@
+
 import { Router } from "express";
 import pool from "../db/pool.js";
 
 const router = Router();
 
 const ML_URL =
+  process.env.ML_URL ||
   "https://cold-chain-ml.onrender.com/predict";
+
+const DEVICE_CODE = "VFR-2/8-Unit-A";
+
+const DEVICE_TIMEOUT_SECONDS = 30;
 
 
 // =========================================================
 // GET /api/prediction
-//
-// PostgreSQL
-//     ↓
-// Recent sensor history
-//     ↓
-// Node.js
-//     ↓
-// Flask ML
-//     ↓
-// Future temperature prediction
-//     ↓
-// Frontend
-//
-// ML timeout removed.
-// Render ML service can take longer when waking/training.
 // =========================================================
 
 router.get("/", async (req, res) => {
 
   try {
 
-    // =====================================================
-    // GET RECENT SENSOR HISTORY
-    // =====================================================
+    // -----------------------------------------------------
+    // 1. GET ACTIVE SESSION AND VACCINE
+    // -----------------------------------------------------
 
-    const historyResult =
-      await pool.query(`
-        SELECT
-          temperature,
-          outside_temperature,
-          recorded_at,
-          device_connected
-        FROM sensor_readings
-        WHERE
-          temperature IS NOT NULL
-          AND outside_temperature IS NOT NULL
-        ORDER BY
-          recorded_at DESC,
-          id DESC
-        LIMIT 100
-      `);
+    const sessionResult = await pool.query(
+      `
+      SELECT
+        ms.id AS session_id,
+        ms.device_id,
+        vp.id AS vaccine_id,
+        vp.code AS vaccine_code,
+        vp.name AS vaccine_name,
+        vp.min_temperature_c,
+        vp.max_temperature_c,
+        d.device_code,
+        d.sampling_interval_seconds
+
+      FROM monitoring_sessions ms
+
+      JOIN vaccine_profiles vp
+        ON ms.vaccine_id = vp.id
+
+      JOIN devices d
+        ON ms.device_id = d.id
+
+      WHERE
+        ms.status = 'active'
+        AND d.device_code = $1
+
+      LIMIT 1
+      `,
+      [DEVICE_CODE]
+    );
 
 
-    // =====================================================
-    // NO SENSOR DATA
-    // =====================================================
+    if (sessionResult.rows.length === 0) {
 
-    if (
-      historyResult.rows.length === 0
-    ) {
+      return res.status(409).json({
 
-      return res.status(503).json({
-        error:
-          "No sensor data available",
+        error: "No active monitoring session found.",
+
+        prediction_status: "NO_ACTIVE_SESSION"
+
       });
 
     }
 
 
-    // =====================================================
-    // REVERSE HISTORY
-    //
-    // Oldest → Newest
-    // =====================================================
+    const session = sessionResult.rows[0];
 
-    const rows =
-      [
-        ...historyResult.rows
-      ].reverse();
+    const sessionId = Number(session.session_id);
 
+    const vaccineCode = session.vaccine_code;
 
-    // =====================================================
-    // LATEST READING
-    // =====================================================
+    const vaccineMin = Number(
+      session.min_temperature_c
+    );
 
-    const latest =
-      rows[rows.length - 1];
+    const vaccineMax = Number(
+      session.max_temperature_c
+    );
 
-
-    const insideTemp =
-      Number(
-        latest.temperature
-      );
+    const samplingInterval = Number(
+      session.sampling_interval_seconds || 10
+    );
 
 
-    const outsideTemp =
-      Number(
-        latest.outside_temperature
-      );
+    // -----------------------------------------------------
+    // 2. FETCH HISTORY FOR THIS SESSION ONLY
+    // -----------------------------------------------------
+
+    const historyResult = await pool.query(
+      `
+      SELECT
+        id,
+        session_id,
+        inside_temperature,
+        outside_temperature,
+        cooling_level,
+        control_mode,
+        device_connected,
+        recorded_at
+
+      FROM sensor_readings
+
+      WHERE
+        session_id = $1
+        AND inside_temperature IS NOT NULL
+        AND outside_temperature IS NOT NULL
+
+      ORDER BY
+        recorded_at DESC,
+        id DESC
+
+      LIMIT 100
+      `,
+      [sessionId]
+    );
 
 
-    // =====================================================
-    // VALIDATE SENSOR DATA
-    // =====================================================
+    if (historyResult.rows.length === 0) {
+
+      return res.status(503).json({
+
+        error: "No sensor readings available for this session.",
+
+        prediction_status: "NO_SENSOR_DATA",
+
+        vaccine: vaccineCode,
+
+        session_id: sessionId
+
+      });
+
+    }
+
+
+    // Oldest reading first
+    const rows = [
+      ...historyResult.rows
+    ].reverse();
+
+
+    const latest = rows[rows.length - 1];
+
+
+    // -----------------------------------------------------
+    // 3. VALIDATE LATEST SENSOR VALUES
+    // -----------------------------------------------------
+
+    const insideTemp = Number(
+      latest.inside_temperature
+    );
+
+    const outsideTemp = Number(
+      latest.outside_temperature
+    );
+
 
     if (
-      !Number.isFinite(
-        insideTemp
-      ) ||
-      !Number.isFinite(
-        outsideTemp
-      )
+      !Number.isFinite(insideTemp) ||
+      !Number.isFinite(outsideTemp)
     ) {
 
       return res.status(500).json({
-        error:
-          "Invalid temperature data",
+
+        error: "Invalid sensor temperature values."
+
       });
 
     }
 
 
-    // =====================================================
-    // DEVICE STATUS
-    // =====================================================
+    // -----------------------------------------------------
+    // 4. CHECK DEVICE STATUS
+    // -----------------------------------------------------
 
-    const recordedTime =
-      new Date(
-        latest.recorded_at
-      ).getTime();
-
-
-    const currentTime =
-      Date.now();
-
+    const recordedTime = new Date(
+      latest.recorded_at
+    ).getTime();
 
     const ageInSeconds =
-      (
-        currentTime -
-        recordedTime
-      ) / 1000;
-
+      (Date.now() - recordedTime) / 1000;
 
     const deviceOnline =
-      ageInSeconds <= 30 &&
+      ageInSeconds >= 0 &&
+      ageInSeconds <= DEVICE_TIMEOUT_SECONDS &&
       latest.device_connected === true;
 
-
-    // =====================================================
-    // DEVICE OFFLINE
-    // =====================================================
 
     if (!deviceOnline) {
 
@@ -165,485 +205,314 @@ router.get("/", async (req, res) => {
 
         max: null,
 
-        risk:
-          "unknown",
+        risk: "unknown",
 
-        coolingDecision:
-          "OFF",
+        coolingDecision: "OFF",
 
-        coolingLevel:
-          0,
+        coolingLevel: 0,
 
-        peltier:
-          false,
+        peltier: false,
 
         futureTemperatures: [],
 
         future_temperatures: [],
 
-        projected_min:
-          null,
+        projected_min: null,
 
-        projected_max:
-          null,
+        projected_max: null,
 
-        future_points:
-          0,
+        future_points: 0,
 
-        trend:
-          "UNKNOWN",
+        trend: "UNKNOWN",
 
-        mode:
-          "DEVICE_OFFLINE",
+        mode: "DEVICE_OFFLINE",
 
-        outsideTemperature:
-          null,
+        outsideTemperature: null,
 
-        deviceConnected:
-          false,
+        deviceConnected: false,
 
-        timestamp:
-          latest.recorded_at,
+        vaccine: vaccineCode,
+
+        vaccineName: session.vaccine_name,
+
+        session_id: sessionId,
+
+        timestamp: latest.recorded_at,
+
+        prediction_status: "DEVICE_OFFLINE"
 
       });
 
     }
 
 
-    // =====================================================
-    // PREPARE HISTORY FOR FLASK
-    // =====================================================
+    // -----------------------------------------------------
+    // 5. PREPARE HISTORY FOR FLASK
+    // -----------------------------------------------------
 
-    const history =
-      rows.map(
-        (item) => {
+    const history = rows.map((item) => ({
 
-          const itemInside =
-            Number(
-              item.temperature
-            );
+      timestamp: item.recorded_at,
+
+      inside_temp: Number(
+        item.inside_temperature
+      ),
+
+      outside_temp: Number(
+        item.outside_temperature
+      ),
+
+      vaccine_code: vaccineCode,
+
+      session_id: sessionId,
+
+      cooling_level:
+        item.cooling_level === null
+          ? null
+          : Number(item.cooling_level),
+
+      mode: item.control_mode || "ML_CONTROL"
+
+    }));
 
 
-          const itemOutside =
-            Number(
-              item.outside_temperature
-            );
+    // -----------------------------------------------------
+    // 6. CALL FLASK ML API
+    // -----------------------------------------------------
+
+    let mlData = null;
+
+    let mlErrorMessage = null;
 
 
-          return {
+    try {
 
-            timestamp:
-              item.recorded_at,
+      const response = await fetch(
+        ML_URL,
+        {
+          method: "POST",
 
-            inside_temp:
-              itemInside,
+          headers: {
+            "Content-Type": "application/json"
+          },
 
-            outside_temp:
-              itemOutside,
+          body: JSON.stringify({
 
-            mode:
-              itemInside > 12
-                ? "PRE_COOLING"
-                : "ML_CONTROL",
+            inside_temperature: insideTemp,
 
-          };
+            outside_temperature: outsideTemp,
+
+            vaccine: vaccineCode,
+
+            session_id: sessionId,
+
+            history
+
+          })
 
         }
       );
 
 
-    // =====================================================
-    // CALL FLASK ML BACKEND
-    //
-    // IMPORTANT:
-    // No AbortController.
-    // No 5-second timeout.
-    // =====================================================
-
-    let mlData = null;
-
-
-    try {
-
-      const response =
-        await fetch(
-          ML_URL,
-          {
-            method:
-              "POST",
-
-            headers: {
-              "Content-Type":
-                "application/json",
-            },
-
-            body:
-              JSON.stringify({
-
-                inside_temperature:
-                  insideTemp,
-
-                outside_temperature:
-                  outsideTemp,
-
-                history,
-
-              }),
-
-          }
-        );
-
-
-      // ===================================================
-      // CHECK ML RESPONSE
-      // ===================================================
-
       if (!response.ok) {
 
+        const errorBody = await response.text();
+
         throw new Error(
-          `ML backend returned HTTP ${response.status}`
+          `ML API returned HTTP ${response.status}: ${errorBody}`
         );
 
       }
 
 
-      mlData =
-        await response.json();
+      mlData = await response.json();
 
 
-      console.log(
-        "[ML] Prediction:",
-        mlData
-      );
+      if (mlData.success === false) {
+
+        throw new Error(
+          mlData.error || "ML prediction failed"
+        );
+
+      }
 
 
-    } catch (mlError) {
+      console.log("[ML] Prediction received:", {
+
+        vaccine: vaccineCode,
+
+        session_id: sessionId,
+
+        prediction_status: mlData.prediction_status,
+
+        future_points:
+          mlData.future_temperatures?.length || 0
+
+      });
+
+
+    } catch (error) {
+
+      mlErrorMessage = error.message;
 
       console.error(
         "[ML] Prediction unavailable:",
-        mlError.message
+        error.message
       );
-
-      mlData =
-        null;
 
     }
 
 
-    // =====================================================
-    // FALLBACK WHEN ML UNAVAILABLE
-    //
-    // > 12°C → Level 2
-    // 2-12°C → Level 1
-    // < 2°C  → Level 0
-    // =====================================================
+    // -----------------------------------------------------
+    // 7. SAFE FALLBACK IF ML IS UNAVAILABLE
+    // -----------------------------------------------------
 
     if (!mlData) {
 
-      let fallbackLevel;
+      let fallbackLevel = 1;
 
+      if (insideTemp > vaccineMax) {
 
-      if (
-        insideTemp > 12
-      ) {
+        fallbackLevel = 2;
 
-        fallbackLevel =
-          2;
+      } else if (insideTemp < vaccineMin) {
 
-      } else if (
-        insideTemp < 2
-      ) {
-
-        fallbackLevel =
-          0;
-
-      } else {
-
-        fallbackLevel =
-          1;
+        fallbackLevel = 0;
 
       }
 
 
-      const fallbackCooling =
-        fallbackLevel > 0;
-
-
-      const fallbackRisk =
-        fallbackLevel === 2
-          ? "high"
-          : fallbackLevel === 1
-          ? "medium"
-          : "low";
-
-
       return res.json({
 
-        current:
-          insideTemp,
+        current: insideTemp,
 
-        temperature:
-          insideTemp,
+        temperature: insideTemp,
 
         data: [
           {
-            x:
-              "Now",
-
-            temp:
-              insideTemp,
-
-            forecast:
-              insideTemp,
-          },
+            x: "Now",
+            temp: insideTemp,
+            forecast: insideTemp
+          }
         ],
 
-        min:
-          Number(
-            insideTemp.toFixed(1)
-          ),
+        min: insideTemp,
 
-        max:
-          Number(
-            insideTemp.toFixed(1)
-          ),
+        max: insideTemp,
 
-        risk:
-          fallbackRisk,
+        risk: "unknown",
 
         coolingDecision:
-          fallbackCooling
-            ? "ON"
-            : "OFF",
+          fallbackLevel > 0 ? "ON" : "OFF",
 
-        coolingLevel:
-          fallbackLevel,
+        coolingLevel: fallbackLevel,
 
-        peltier:
-          fallbackCooling,
+        peltier: fallbackLevel > 0,
 
         futureTemperatures: [],
 
         future_temperatures: [],
 
-        projected_min:
-          null,
+        projected_min: null,
 
-        projected_max:
-          null,
+        projected_max: null,
 
-        future_points:
-          0,
+        future_points: 0,
 
-        trend:
-          "WAITING",
+        trend: "UNKNOWN",
 
-        mode:
-          insideTemp > 12
-            ? "PRE_COOLING"
-            : "ML_CONTROL",
+        mode: "SAFETY_FALLBACK",
 
-        outsideTemperature:
-          outsideTemp,
+        outsideTemperature: outsideTemp,
 
-        deviceConnected:
-          true,
+        deviceConnected: true,
 
-        timestamp:
-          latest.recorded_at,
+        vaccine: vaccineCode,
 
-        prediction_status:
-          "ML_TEMPORARILY_UNAVAILABLE",
+        vaccineName: session.vaccine_name,
+
+        session_id: sessionId,
+
+        timestamp: latest.recorded_at,
+
+        prediction_status: "ML_UNAVAILABLE",
+
+        message: mlErrorMessage
 
       });
 
     }
 
 
-    // =====================================================
-    // COOLING LEVEL FROM ML
-    // =====================================================
+    // -----------------------------------------------------
+    // 8. READ COOLING LEVEL FROM ML
+    // -----------------------------------------------------
 
-    const coolingLevel =
-      Number(
-        mlData.cooling_level ?? 0
-      );
+    const predictedLevel = Number(
+      mlData.cooling_level
+    );
 
-
-    const safeCoolingLevel =
-      [0, 1, 2].includes(
-        coolingLevel
-      )
-        ? coolingLevel
+    let finalCoolingLevel =
+      [0, 1, 2].includes(predictedLevel)
+        ? predictedLevel
         : 0;
 
 
-    // =====================================================
-    // SAFETY OVERRIDE
-    //
-    // Current > 12 → Level 2
-    // Current < 2  → Level 0
-    // Otherwise ML result
-    // =====================================================
+    // -----------------------------------------------------
+    // 9. VACCINE-SPECIFIC SAFETY OVERRIDE
+    // -----------------------------------------------------
 
-    let finalCoolingLevel =
-      safeCoolingLevel;
+    if (insideTemp > vaccineMax) {
 
+      finalCoolingLevel = 2;
 
-    if (
-      insideTemp > 12
-    ) {
+    } else if (insideTemp < vaccineMin) {
 
-      finalCoolingLevel =
-        2;
-
-    } else if (
-      insideTemp < 2
-    ) {
-
-      finalCoolingLevel =
-        0;
+      finalCoolingLevel = 0;
 
     }
 
 
-    // =====================================================
-    // RISK
-    // =====================================================
-
-    let risk;
-
-
-    if (
-      finalCoolingLevel === 0
-    ) {
-
-      risk =
-        "low";
-
-    } else if (
-      finalCoolingLevel === 1
-    ) {
-
-      risk =
-        "medium";
-
-    } else {
-
-      risk =
-        "high";
-
-    }
-
-
-    // =====================================================
-    // COOLING DECISION
-    // =====================================================
-
-    const coolingDecision =
-      finalCoolingLevel > 0
-        ? "ON"
-        : "OFF";
-
-
-    // =====================================================
-    // PELTIER
-    // =====================================================
-
-    const peltier =
-      finalCoolingLevel > 0;
-
-
-    // =====================================================
-    // FUTURE TEMPERATURES
-    // =====================================================
+    // -----------------------------------------------------
+    // 10. FUTURE TEMPERATURES
+    // -----------------------------------------------------
 
     const futureTemperatures =
-      Array.isArray(
-        mlData.future_temperatures
-      )
+      Array.isArray(mlData.future_temperatures)
         ? mlData.future_temperatures
             .map(Number)
-            .filter(
-              Number.isFinite
-            )
+            .filter(Number.isFinite)
         : [];
 
 
-    // =====================================================
-    // CURRENT
-    // =====================================================
+    // -----------------------------------------------------
+    // 11. GRAPH DATA
+    // -----------------------------------------------------
 
-    const current =
-      insideTemp;
+    const data = [
 
-
-    // =====================================================
-    // PROJECTED VALUES
-    // =====================================================
-
-    const projectedValues = [
-
-      current,
-
-      ...futureTemperatures,
+      {
+        x: "Now",
+        temp: insideTemp,
+        forecast: insideTemp
+      }
 
     ];
 
 
-    const min =
-      projectedValues.length > 0
-        ? Math.min(
-            ...projectedValues
-          )
-        : current;
-
-
-    const max =
-      projectedValues.length > 0
-        ? Math.max(
-            ...projectedValues
-          )
-        : current;
-
-
-    // =====================================================
-    // GRAPH DATA
-    // =====================================================
-
-    const data = [];
-
-
-    data.push({
-
-      x:
-        "Now",
-
-      temp:
-        current,
-
-      forecast:
-        current,
-
-    });
-
-
     futureTemperatures.forEach(
-      (
-        temperature,
-        index
-      ) => {
+      (temperature, index) => {
+
+        const secondsAhead =
+          (index + 1) * samplingInterval;
 
         data.push({
 
-          x:
-            `+${(index + 1) * 5}m`,
+          x: `+${secondsAhead}s`,
 
-          temp:
-            null,
+          temp: null,
 
-          forecast:
-            temperature,
+          forecast: temperature
 
         });
 
@@ -651,101 +520,111 @@ router.get("/", async (req, res) => {
     );
 
 
-    // =====================================================
-    // TREND
-    // =====================================================
+    // -----------------------------------------------------
+    // 12. PROJECTED MINIMUM AND MAXIMUM
+    // -----------------------------------------------------
 
-    const trend =
-      mlData.trend ||
-      "STABLE";
+    const projectedMin =
+      futureTemperatures.length > 0
+        ? Math.min(...futureTemperatures)
+        : null;
 
-
-    // =====================================================
-    // MODE
-    // =====================================================
-
-    const mode =
-      mlData.mode ||
-      (
-        insideTemp > 12
-          ? "PRE_COOLING"
-          : "ML_CONTROL"
-      );
+    const projectedMax =
+      futureTemperatures.length > 0
+        ? Math.max(...futureTemperatures)
+        : null;
 
 
-    // =====================================================
-    // FINAL RESPONSE
-    // =====================================================
+    const allTemperatures = [
+
+      insideTemp,
+
+      ...futureTemperatures
+
+    ];
+
+
+    const min = Math.min(
+      ...allTemperatures
+    );
+
+    const max = Math.max(
+      ...allTemperatures
+    );
+
+
+    // -----------------------------------------------------
+    // 13. FINAL RESPONSE
+    // -----------------------------------------------------
+
+    const coolingDecision =
+      finalCoolingLevel > 0 ? "ON" : "OFF";
+
+
+    const risk =
+      insideTemp < vaccineMin ||
+      insideTemp > vaccineMax
+        ? "high"
+        : projectedMin !== null &&
+          projectedMin < vaccineMin ||
+          projectedMax !== null &&
+          projectedMax > vaccineMax
+          ? "medium"
+          : "low";
+
 
     return res.json({
 
-      current,
+      current: insideTemp,
 
-      temperature:
-        current,
+      temperature: insideTemp,
 
       data,
 
-      min:
-        Number(
-          min.toFixed(1)
-        ),
+      min: Number(min.toFixed(2)),
 
-      max:
-        Number(
-          max.toFixed(1)
-        ),
+      max: Number(max.toFixed(2)),
 
       risk,
 
       coolingDecision,
 
-      coolingLevel:
-        finalCoolingLevel,
+      coolingLevel: finalCoolingLevel,
 
-      peltier,
+      peltier: finalCoolingLevel > 0,
 
       futureTemperatures,
 
-      future_temperatures:
-        futureTemperatures,
+      future_temperatures: futureTemperatures,
 
-      projected_min:
-        futureTemperatures.length
-          ? Number(
-              Math.min(
-                ...futureTemperatures
-              ).toFixed(1)
-            )
-          : null,
+      projected_min: projectedMin,
 
-      projected_max:
-        futureTemperatures.length
-          ? Number(
-              Math.max(
-                ...futureTemperatures
-              ).toFixed(1)
-            )
-          : null,
+      projected_max: projectedMax,
 
-      future_points:
-        futureTemperatures.length,
+      future_points: futureTemperatures.length,
 
-      trend,
+      trend: mlData.trend || "UNKNOWN",
 
-      mode,
+      mode: mlData.mode || "ML_CONTROL",
 
-      outsideTemperature:
-        outsideTemp,
+      outsideTemperature: outsideTemp,
 
-      deviceConnected:
-        true,
+      deviceConnected: true,
 
-      timestamp:
-        latest.recorded_at,
+      vaccine: vaccineCode,
+
+      vaccineName: session.vaccine_name,
+
+      targetMin: vaccineMin,
+
+      targetMax: vaccineMax,
+
+      session_id: sessionId,
+
+      timestamp: latest.recorded_at,
 
       prediction_status:
-        "ACTIVE",
+        mlData.prediction_status || "ACTIVE"
 
     });
 
@@ -760,11 +639,9 @@ router.get("/", async (req, res) => {
 
     return res.status(500).json({
 
-      error:
-        "Unable to process prediction.",
+      error: "Unable to process prediction.",
 
-      details:
-        error.message,
+      details: error.message
 
     });
 

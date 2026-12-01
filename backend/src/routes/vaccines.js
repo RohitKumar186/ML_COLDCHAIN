@@ -6,37 +6,34 @@ const router = Router();
 
 // Format database row for frontend
 function formatVaccine(row) {
+  const min = Number(row.min_temperature_c);
+  const max = Number(row.max_temperature_c);
+
   return {
     id: row.id,
     name: row.name,
-    productIdentifier: row.product_identifier,
-    minStorageTemp:
-      row.min_storage_temp === null
-        ? null
-        : Number(row.min_storage_temp),
-    maxStorageTemp:
-      row.max_storage_temp === null
-        ? null
-        : Number(row.max_storage_temp),
-    temperatureUnit: row.temperature_unit,
-    storageInstructions: row.storage_instructions,
-    sourceReference: row.source_reference,
+    productIdentifier: row.code,
+    minStorageTemp: min,
+    maxStorageTemp: max,
+    temperatureUnit: "C",
+    storageInstructions: null,
+    sourceReference: null,
     isActive: row.is_active,
-    configurationVerified: row.configuration_verified,
+
+    // Validates that the stored temperature range is sensible.
+    configurationVerified:
+      Number.isFinite(min) &&
+      Number.isFinite(max) &&
+      min < max,
   };
 }
 
 // Validate temperature configuration
 function isValidTemperatureConfiguration(vaccine) {
-  const min = vaccine.minStorageTemp;
-  const max = vaccine.maxStorageTemp;
-
   return (
-    typeof min === "number" &&
-    Number.isFinite(min) &&
-    typeof max === "number" &&
-    Number.isFinite(max) &&
-    min < max &&
+    Number.isFinite(vaccine.minStorageTemp) &&
+    Number.isFinite(vaccine.maxStorageTemp) &&
+    vaccine.minStorageTemp < vaccine.maxStorageTemp &&
     vaccine.temperatureUnit === "C" &&
     vaccine.configurationVerified === true
   );
@@ -46,16 +43,12 @@ function isValidTemperatureConfiguration(vaccine) {
 const VACCINE_QUERY = `
   SELECT
     id,
+    code,
     name,
-    product_identifier,
-    min_storage_temp,
-    max_storage_temp,
-    temperature_unit,
-    storage_instructions,
-    source_reference,
-    is_active,
-    configuration_verified
-  FROM vaccines
+    min_temperature_c,
+    max_temperature_c,
+    is_active
+  FROM vaccine_profiles
 `;
 
 // GET /api/vaccines

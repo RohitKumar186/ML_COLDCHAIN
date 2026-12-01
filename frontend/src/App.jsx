@@ -127,34 +127,35 @@ function VaccineSelectionModal({
   const [error, setError] = useState("");
 
   async function loadVaccines() {
-    setLoading(true);
-    setError("");
+  setLoading(true);
+  setError("");
 
-    try {
-      const data = await getVaccines();
+  try {
+    const data = await getVaccines();
 
-      if (!Array.isArray(data)) {
-        throw new Error(
-          "Unexpected vaccine API response. Expected a vaccine list."
-        );
-      }
+    const vaccineList = Array.isArray(data)
+      ? data
+      : data.vaccines;
 
-      setVaccines(data);
-
-      const currentExists = data.some(
-        (vaccine) =>
-          String(vaccine.id) === String(selectedId)
-      );
-
-      if (!currentExists) {
-        setSelectedId("");
-      }
-    } catch (err) {
-      setError(err.message || "Unable to load vaccines.");
-    } finally {
-      setLoading(false);
+    if (!Array.isArray(vaccineList)) {
+      throw new Error("Unexpected vaccine API response.");
     }
+
+    setVaccines(vaccineList);
+
+    const currentExists = vaccineList.some(
+      (vaccine) => String(vaccine.id) === String(selectedId)
+    );
+
+    if (!currentExists) {
+      setSelectedId("");
+    }
+  } catch (err) {
+    setError(err.message || "Unable to load vaccines.");
+  } finally {
+    setLoading(false);
   }
+}
 
   useEffect(() => {
     if (open) {
@@ -465,21 +466,50 @@ export default function App() {
     };
   }, []);
 
-  function handleVaccineConfirm(vaccine) {
-    if (!canSelectVaccine(vaccine)) return;
+  
+async function handleVaccineConfirm(vaccine) {
+  if (!canSelectVaccine(vaccine)) return;
 
-    try {
-      localStorage.setItem(
-        STORAGE_KEY,
-        JSON.stringify(vaccine)
-      );
-    } catch {
-      // Continue with current-session state.
+  try {
+    const API_BASE =
+      import.meta.env.VITE_API_URL || "http://localhost:4000";
+
+    const response = await fetch(`${API_BASE}/api/sessions/start`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        vaccineId: vaccine.id,
+      }),
+    });
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      throw new Error(data.error || "Unable to start monitoring session");
     }
+
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify(vaccine)
+    );
+
+    localStorage.setItem(
+      "coldChainActiveSession",
+      JSON.stringify(data.session)
+    );
 
     setSelectedVaccine(vaccine);
     setModalOpen(false);
+
+    console.log("Monitoring session:", data.session);
+  } catch (error) {
+    console.error("Session start failed:", error);
+    alert(error.message);
   }
+}
+
 
   function handleChangeVaccine() {
     setModalOpen(true);

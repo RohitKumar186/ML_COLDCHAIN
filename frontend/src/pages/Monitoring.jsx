@@ -1,3 +1,4 @@
+
 import React, {
   useEffect,
   useMemo,
@@ -26,7 +27,7 @@ import "../css/monitoring.css";
 import { getMonitoring } from "../api";
 
 
-// Convert configured vaccine limits to Celsius because sensor readings are in Celsius.
+// Convert configured vaccine limits to Celsius.
 function getVaccineLimits(vaccine) {
   if (!vaccine) return null;
 
@@ -60,26 +61,10 @@ function getVaccineLimits(vaccine) {
 // =========================================================
 
 const timeOptions = [
-  {
-    key: "10m",
-    label: "10 min",
-    points: 10,
-  },
-  {
-    key: "30m",
-    label: "30 min",
-    points: 30,
-  },
-  {
-    key: "1h",
-    label: "1 hr",
-    points: 60,
-  },
-  {
-    key: "all",
-    label: "All time",
-    points: 120,
-  },
+  { key: "10m", label: "10 min", points: 10 },
+  { key: "30m", label: "30 min", points: 30 },
+  { key: "1h", label: "1 hr", points: 60 },
+  { key: "all", label: "All time", points: 120 },
 ];
 
 
@@ -87,18 +72,12 @@ const timeOptions = [
 // FAILURE ITEM
 // =========================================================
 
-function FailureItem({
-  title,
-  failed,
-}) {
+function FailureItem({ title, failed }) {
   return (
     <div className="failure-item">
-
       <div
         className={`failure-status ${
-          failed
-            ? "failed"
-            : "working"
+          failed ? "failed" : "working"
         }`}
       >
         {failed ? (
@@ -109,25 +88,18 @@ function FailureItem({
       </div>
 
       <div className="failure-info">
-
-        <b>
-          {title}
-        </b>
+        <b>{title}</b>
 
         <span
           className={
-            failed
-              ? "failure-text"
-              : "working-text"
+            failed ? "failure-text" : "working-text"
           }
         >
           {failed
             ? "Failure detected"
             : "Working normally"}
         </span>
-
       </div>
-
     </div>
   );
 }
@@ -139,32 +111,22 @@ function FailureItem({
 
 export default function Monitoring({ selectedVaccine }) {
 
-  // Vaccine limits come from the selected database record.
-  // Sensor readings are Celsius, so Fahrenheit limits are converted.
   const vaccineLimits = getVaccineLimits(selectedVaccine);
   const minTempC = vaccineLimits?.minC ?? null;
   const maxTempC = vaccineLimits?.maxC ?? null;
-  const configuredRangeLabel = vaccineLimits?.label || "Not verified";
+  const configuredRangeLabel =
+    vaccineLimits?.label || "Not verified";
 
 
   // =======================================================
   // SENSOR VALUES
   // =======================================================
 
-  const [temp, setTemp] =
-    useState(null);
-
-  const [outsideTemp, setOutsideTemp] =
-    useState(null);
-
-  const [voltage, setVoltage] =
-    useState(null);
-
-  const [doorOpen, setDoorOpen] =
-    useState(null);
-
-  const [coolingOn, setCoolingOn] =
-    useState(false);
+  const [temp, setTemp] = useState(null);
+  const [outsideTemp, setOutsideTemp] = useState(null);
+  const [voltage, setVoltage] = useState(null);
+  const [doorOpen, setDoorOpen] = useState(null);
+  const [coolingOn, setCoolingOn] = useState(false);
 
 
   // =======================================================
@@ -193,22 +155,16 @@ export default function Monitoring({ selectedVaccine }) {
   // TEMPERATURE HISTORY
   // =======================================================
 
-  const [tempHistory, setTempHistory] =
-    useState([]);
-
-  const [graphRange, setGraphRange] =
-    useState("10m");
+  const [tempHistory, setTempHistory] = useState([]);
+  const [graphRange, setGraphRange] = useState("10m");
 
 
   // =======================================================
   // UI
   // =======================================================
 
-  const [loading, setLoading] =
-    useState(true);
-
-  const [backendError, setBackendError] =
-    useState("");
+  const [loading, setLoading] = useState(true);
+  const [backendError, setBackendError] = useState("");
 
 
   // =======================================================
@@ -216,67 +172,18 @@ export default function Monitoring({ selectedVaccine }) {
   // =======================================================
 
   const loadMonitoring = async () => {
-
     try {
+      const data = await getMonitoring();
 
-      const data =
-        await getMonitoring();
-
-      console.log(
-        "Monitoring API:",
-        data
-      );
+      console.log("Monitoring API:", data);
 
 
-      // ===================================================
       // DEVICE CONNECTION
-      // ===================================================
+      // This is separate from whether saved readings exist.
 
-      const connected =
-        data?.deviceConnected === true;
+      const connected = data?.deviceConnected === true;
 
-      setDeviceConnected(
-        connected
-      );
-
-
-      // ===================================================
-      // COMPLETE DEVICE OFFLINE
-      //
-      // If ESP32/device itself is offline:
-      //
-      // Temperature → FAILURE
-      // Voltage     → FAILURE
-      // Door        → FAILURE
-      //
-      // This is intentionally different from an
-      // individual sensor failure.
-      // ===================================================
-
-      if (!connected) {
-
-        setTemp(null);
-
-        setOutsideTemp(null);
-
-        setVoltage(null);
-
-        setDoorOpen(null);
-
-        setCoolingOn(false);
-
-        setTemperatureFailure(true);
-
-        setVoltageFailure(true);
-
-        setDoorFailure(true);
-
-        setBackendError("");
-
-        setLoading(false);
-
-        return;
-      }
+      setDeviceConnected(connected);
 
 
       // ===================================================
@@ -286,71 +193,38 @@ export default function Monitoring({ selectedVaccine }) {
       const temperatureValue =
         data?.insideTemperature !== null &&
         data?.insideTemperature !== undefined
-          ? Number(
-              data.insideTemperature
-            )
+          ? Number(data.insideTemperature)
           : null;
-
 
       const temperatureFault =
         data?.temperatureFailure === true ||
         temperatureValue === null ||
-        !Number.isFinite(
-          temperatureValue
-        );
+        !Number.isFinite(temperatureValue);
 
-
-      setTemperatureFailure(
-        temperatureFault
-      );
-
+      setTemperatureFailure(temperatureFault);
 
       if (!temperatureFault) {
+        setTemp(temperatureValue);
 
-        setTemp(
-          temperatureValue
-        );
+        // Add current value to graph history.
+        setTempHistory((history) => {
+          const now = new Date();
 
+          const time = now.toLocaleTimeString([], {
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit",
+          });
 
-        // ===============================================
-        // ADD CURRENT VALUE TO GRAPH HISTORY
-        // ===============================================
-
-        setTempHistory(
-          (history) => {
-
-            const now =
-              new Date();
-
-            const time =
-              now.toLocaleTimeString(
-                [],
-                {
-                  hour: "2-digit",
-                  minute: "2-digit",
-                  second: "2-digit",
-                }
-              );
-
-
-            return [
-              ...history.slice(-119),
-
-              {
-                time,
-                value:
-                  temperatureValue,
-              },
-            ];
-
-          }
-        );
-
+          return [
+            ...history.slice(-119),
+            {
+              time,
+              value: temperatureValue,
+            },
+          ];
+        });
       } else {
-
-        // Only temperature becomes unavailable.
-        // Voltage and door continue independently.
-
         setTemp(null);
       }
 
@@ -362,27 +236,16 @@ export default function Monitoring({ selectedVaccine }) {
       const outsideTemperatureValue =
         data?.outsideTemperature !== null &&
         data?.outsideTemperature !== undefined
-          ? Number(
-              data.outsideTemperature
-            )
+          ? Number(data.outsideTemperature)
           : null;
-
 
       if (
         outsideTemperatureValue !== null &&
-        Number.isFinite(
-          outsideTemperatureValue
-        )
+        Number.isFinite(outsideTemperatureValue)
       ) {
-
-        setOutsideTemp(
-          outsideTemperatureValue
-        );
-
+        setOutsideTemp(outsideTemperatureValue);
       } else {
-
         setOutsideTemp(null);
-
       }
 
 
@@ -393,36 +256,21 @@ export default function Monitoring({ selectedVaccine }) {
       const voltageValue =
         data?.voltage !== null &&
         data?.voltage !== undefined
-          ? Number(
-              data.voltage
-            )
+          ? Number(data.voltage)
           : null;
-
 
       const voltageFault =
         data?.voltageFailure === true ||
         voltageValue === null ||
-        !Number.isFinite(
-          voltageValue
-        ) ||
+        !Number.isFinite(voltageValue) ||
         voltageValue <= 0;
 
-
-      setVoltageFailure(
-        voltageFault
-      );
-
+      setVoltageFailure(voltageFault);
 
       if (!voltageFault) {
-
-        setVoltage(
-          voltageValue
-        );
-
+        setVoltage(voltageValue);
       } else {
-
         setVoltage(null);
-
       }
 
 
@@ -435,24 +283,12 @@ export default function Monitoring({ selectedVaccine }) {
         data?.doorOpen === null ||
         data?.doorOpen === undefined;
 
-
-      setDoorFailure(
-        doorFault
-      );
-
+      setDoorFailure(doorFault);
 
       if (!doorFault) {
-
-        setDoorOpen(
-          Boolean(
-            data.doorOpen
-          )
-        );
-
+        setDoorOpen(Boolean(data.doorOpen));
       } else {
-
         setDoorOpen(null);
-
       }
 
 
@@ -460,47 +296,24 @@ export default function Monitoring({ selectedVaccine }) {
       // COOLING
       // ===================================================
 
-      setCoolingOn(
-        Boolean(
-          data?.coolingOn
-        )
-      );
-
+      setCoolingOn(Boolean(data?.coolingOn));
 
       setBackendError("");
-
       setLoading(false);
 
     } catch (error) {
-
-      console.error(
-        "Monitoring API error:",
-        error
-      );
-
-
-      // ===================================================
-      // BACKEND / DEVICE UNAVAILABLE
-      //
-      // Treat all critical sensors as failed.
-      // ===================================================
+      console.error("Monitoring API error:", error);
 
       setDeviceConnected(false);
 
       setTemp(null);
-
       setOutsideTemp(null);
-
       setVoltage(null);
-
       setDoorOpen(null);
-
       setCoolingOn(false);
 
       setTemperatureFailure(true);
-
       setVoltageFailure(true);
-
       setDoorFailure(true);
 
       setBackendError(
@@ -514,30 +327,16 @@ export default function Monitoring({ selectedVaccine }) {
 
   // =======================================================
   // LIVE POLLING
-  //
-  // Check every 5 seconds.
   // =======================================================
 
   useEffect(() => {
-
     loadMonitoring();
 
-    const interval =
-      setInterval(
-        () => {
-          loadMonitoring();
-        },
-        5000
-      );
+    const interval = setInterval(() => {
+      loadMonitoring();
+    }, 5000);
 
-    return () => {
-
-      clearInterval(
-        interval
-      );
-
-    };
-
+    return () => clearInterval(interval);
   }, []);
 
 
@@ -545,60 +344,32 @@ export default function Monitoring({ selectedVaccine }) {
   // GRAPH DATA
   // =======================================================
 
-  const graphData =
-    useMemo(() => {
+  const graphData = useMemo(() => {
+    const selectedOption = timeOptions.find(
+      (option) => option.key === graphRange
+    );
 
-      const selectedOption =
-        timeOptions.find(
-          (option) =>
-            option.key ===
-            graphRange
-        );
+    const points = selectedOption?.points || 10;
 
+    return tempHistory.slice(-points);
 
-      const points =
-        selectedOption?.points ||
-        10;
-
-
-      return tempHistory.slice(
-        -points
-      );
-
-    }, [
-      tempHistory,
-      graphRange,
-    ]);
+  }, [tempHistory, graphRange]);
 
 
   // =======================================================
   // MIN / MAX
   // =======================================================
 
-  const values =
-    graphData.map(
-      (item) =>
-        item.value
-    );
-
+  const values = graphData.map((item) => item.value);
 
   const lowest =
-    deviceConnected &&
-    !temperatureFailure &&
-    values.length > 0
-      ? Math.min(
-          ...values
-        )
+    !temperatureFailure && values.length > 0
+      ? Math.min(...values)
       : null;
 
-
   const highest =
-    deviceConnected &&
-    !temperatureFailure &&
-    values.length > 0
-      ? Math.max(
-          ...values
-        )
+    !temperatureFailure && values.length > 0
+      ? Math.max(...values)
       : null;
 
 
@@ -607,9 +378,7 @@ export default function Monitoring({ selectedVaccine }) {
   // =======================================================
 
   const tempStatus =
-    !deviceConnected ||
-    temperatureFailure ||
-    !vaccineLimits
+    temperatureFailure || !vaccineLimits
       ? "bad"
       : temp !== null &&
         temp >= minTempC &&
@@ -623,7 +392,6 @@ export default function Monitoring({ selectedVaccine }) {
   // =======================================================
 
   const anyFailure =
-    !deviceConnected ||
     temperatureFailure ||
     voltageFailure ||
     doorFailure;
@@ -636,15 +404,10 @@ export default function Monitoring({ selectedVaccine }) {
   return (
     <div>
 
-
-      {/* =================================================
-          PAGE HEADER
-      ================================================= */}
+      {/* PAGE HEADER */}
 
       <div className="page-head">
-
         <div>
-
           <div className="eyebrow">
             01 · LIVE SYSTEM
           </div>
@@ -658,20 +421,13 @@ export default function Monitoring({ selectedVaccine }) {
             failure detection for the selected
             vaccine refrigerator.
           </p>
-
         </div>
-
-
-        {/* OVERALL STATUS */}
 
         <span
           className={`badge ${
-            anyFailure
-              ? "bad"
-              : "ok"
+            anyFailure ? "bad" : "ok"
           }`}
         >
-
           {anyFailure ? (
             <AlertTriangle size={12} />
           ) : (
@@ -683,75 +439,47 @@ export default function Monitoring({ selectedVaccine }) {
             : anyFailure
             ? "Attention required"
             : "System healthy"}
-
         </span>
-
       </div>
 
 
-      {/* =================================================
-          BACKEND ERROR
-      ================================================= */}
+      {/* BACKEND ERROR */}
 
       {backendError && (
-
         <div className="alert warn">
-
           <AlertTriangle size={14} />
-
           {backendError}
-
         </div>
-
       )}
 
 
-      {/* =================================================
-          VACCINE CONFIGURATION WARNING
-      ================================================= */}
+      {/* VACCINE CONFIGURATION WARNING */}
 
       {!vaccineLimits && (
-
         <div className="alert warn" role="alert">
-
           <AlertTriangle size={14} />
-
           Selected vaccine storage limits are missing or unverified.
           Temperature compliance cannot be assessed until a verified
           configuration is available.
-
         </div>
-
       )}
 
 
-      {/* =================================================
-          TEMPERATURE + HISTORY
-      ================================================= */}
+      {/* TEMPERATURE + HISTORY */}
 
       <div className="monitoring-main">
 
-
-        {/* =================================================
-            TEMPERATURE CARD
-        ================================================= */}
+        {/* TEMPERATURE CARD */}
 
         <div className="card sensor-card temperature-card">
 
-
           <div className="card-head">
-
             <div className="sensor-title">
-
               <span className="sensor-icon">
-
                 <Thermometer size={17} />
-
               </span>
 
-
               <div>
-
                 <h3 className="card-title">
                   Temperature
                 </h3>
@@ -759,21 +487,11 @@ export default function Monitoring({ selectedVaccine }) {
                 <div className="card-sub">
                   Core sensor · {selectedVaccine?.name || "No vaccine selected"}
                 </div>
-
               </div>
-
             </div>
 
-
-            <span
-              className={`badge ${
-                tempStatus
-              }`}
-            >
-
-              {!deviceConnected
-                ? "Offline"
-                : temperatureFailure
+            <span className={`badge ${tempStatus}`}>
+              {temperatureFailure
                 ? "Fault"
                 : !vaccineLimits
                 ? "Limits unavailable"
@@ -782,102 +500,65 @@ export default function Monitoring({ selectedVaccine }) {
                   temp <= maxTempC
                 ? "Normal"
                 : "Warning"}
-
             </span>
-
           </div>
 
 
           {/* CURRENT VALUE */}
 
-          <div
-            className={`sensor-value ${
-              tempStatus
-            }`}
-          >
-
-            {loading ||
-            temp === null
+          <div className={`sensor-value ${tempStatus}`}>
+            {loading || temp === null
               ? "—"
               : temp.toFixed(1)}
 
-            <small>
-              °C
-            </small>
-
+            <small>°C</small>
           </div>
 
 
           {/* MIN / MAX */}
 
           <div className="sensor-minmax">
-
             <div>
-
-              <span>
-                Lowest
-              </span>
-
+              <span>Lowest</span>
               <b>
-
                 {lowest === null
                   ? "—"
                   : `${lowest.toFixed(1)}°C`}
-
               </b>
-
             </div>
 
-
             <div>
-
-              <span>
-                Highest
-              </span>
-
+              <span>Highest</span>
               <b>
-
                 {highest === null
                   ? "—"
                   : `${highest.toFixed(1)}°C`}
-
               </b>
-
             </div>
-
           </div>
 
 
           {/* VACCINE STORAGE RANGE */}
 
           <div className="temperature-range">
-
             <span>
               {selectedVaccine?.name
                 ? `${selectedVaccine.name} storage range`
                 : "Selected vaccine storage range"}
             </span>
 
-            <strong>
-              {configuredRangeLabel}
-            </strong>
-
+            <strong>{configuredRangeLabel}</strong>
           </div>
 
         </div>
 
 
-        {/* =================================================
-            TEMPERATURE HISTORY
-        ================================================= */}
+        {/* TEMPERATURE HISTORY */}
 
         <div className="card temperature-chart-card">
 
-
           <div className="chart-header">
-
             <div>
-
               <h3 className="card-title">
                 Temperature History
               </h3>
@@ -885,76 +566,49 @@ export default function Monitoring({ selectedVaccine }) {
               <div className="card-sub">
                 Historical temperature readings
               </div>
-
             </div>
 
-
             <span className="chart-live">
-
-              {deviceConnected &&
-              !temperatureFailure
+              {deviceConnected && !temperatureFailure
                 ? "LIVE"
-                : "OFFLINE"}
-
+                : !temperatureFailure
+                ? "SAVED DATA"
+                : "NO DATA"}
             </span>
-
           </div>
 
 
           {/* RANGE SELECTOR */}
 
           <div className="range-selector">
-
-            {timeOptions.map(
-              (option) => (
-
-                <button
-                  type="button"
-                  key={option.key}
-                  className={
-                    graphRange ===
-                    option.key
-                      ? "range-option active"
-                      : "range-option"
-                  }
-                  onClick={() =>
-                    setGraphRange(
-                      option.key
-                    )
-                  }
-                >
-
-                  {option.label}
-
-                </button>
-              )
-            )}
-
+            {timeOptions.map((option) => (
+              <button
+                type="button"
+                key={option.key}
+                className={
+                  graphRange === option.key
+                    ? "range-option active"
+                    : "range-option"
+                }
+                onClick={() => setGraphRange(option.key)}
+              >
+                {option.label}
+              </button>
+            ))}
           </div>
 
 
           {/* CHART */}
 
           <div className="monitor-chart">
-
-            <ResponsiveContainer
-              width="100%"
-              height="100%"
-            >
-
-              <AreaChart
-                data={graphData}
-              >
+            <ResponsiveContainer width="100%" height="100%">
+              <AreaChart data={graphData}>
 
                 <CartesianGrid
                   stroke="#e7ebf1"
                   strokeDasharray="3 3"
                   vertical={false}
                 />
-
-
-                {/* Show the configured vaccine range only
-                    when the configuration is verified. */}
 
                 {vaccineLimits && (
                   <ReferenceArea
@@ -965,20 +619,14 @@ export default function Monitoring({ selectedVaccine }) {
                   />
                 )}
 
-
                 <XAxis
                   dataKey="time"
-                  tick={{
-                    fontSize: 10,
-                  }}
+                  tick={{ fontSize: 10 }}
                   minTickGap={25}
                 />
 
-
                 <YAxis
-                  tick={{
-                    fontSize: 10,
-                  }}
+                  tick={{ fontSize: 10 }}
                   domain={
                     vaccineLimits
                       ? [
@@ -1000,14 +648,12 @@ export default function Monitoring({ selectedVaccine }) {
                   tickCount={6}
                 />
 
-
                 <Tooltip
                   formatter={(value) => [
                     `${value}°C`,
                     "Temperature",
                   ]}
                 />
-
 
                 <Area
                   type="monotone"
@@ -1019,43 +665,26 @@ export default function Monitoring({ selectedVaccine }) {
                 />
 
               </AreaChart>
-
             </ResponsiveContainer>
-
           </div>
 
 
           {/* CHART FOOTER */}
 
           <div className="chart-footer">
-
             <span>
-
               Configured range:{" "}
-
-              <b>
-                {configuredRangeLabel}
-              </b>
-
+              <b>{configuredRangeLabel}</b>
             </span>
 
-
             <span>
-
               Current:{" "}
-
               <b>
-
-                {!deviceConnected ||
-                temperatureFailure ||
-                temp === null
+                {temperatureFailure || temp === null
                   ? "—"
                   : `${temp.toFixed(1)}°C`}
-
               </b>
-
             </span>
-
           </div>
 
         </div>
@@ -1063,23 +692,15 @@ export default function Monitoring({ selectedVaccine }) {
       </div>
 
 
-      {/* =================================================
-          OUTSIDE TEMPERATURE + VOLTAGE
-      ================================================= */}
+      {/* OUTSIDE TEMPERATURE + VOLTAGE */}
 
       <div className="grid grid-2">
 
-
-        {/* =================================================
-            OUTSIDE TEMPERATURE
-        ================================================= */}
+        {/* OUTSIDE TEMPERATURE */}
 
         <div className="card">
-
           <div className="card-head">
-
             <div>
-
               <h3 className="card-title">
                 Outside Temperature
               </h3>
@@ -1087,55 +708,36 @@ export default function Monitoring({ selectedVaccine }) {
               <div className="card-sub">
                 DHT22 external temperature sensor
               </div>
-
             </div>
-
 
             <span
               className={`badge ${
-                !deviceConnected ||
-                outsideTemp === null
-                  ? "bad"
-                  : "ok"
+                outsideTemp === null ? "bad" : "ok"
               }`}
             >
-
-              {!deviceConnected ||
-              outsideTemp === null
-                ? "OFFLINE"
-                : "LIVE"}
-
+              {outsideTemp === null
+                ? "NO DATA"
+                : deviceConnected
+                ? "LIVE"
+                : "SAVED"}
             </span>
-
           </div>
 
-
           <div className="sensor-value">
-
-            {!deviceConnected ||
-            outsideTemp === null
+            {outsideTemp === null
               ? "—"
               : outsideTemp.toFixed(1)}
 
-            <small>
-              °C
-            </small>
-
+            <small>°C</small>
           </div>
-
         </div>
 
 
-        {/* =================================================
-            VOLTAGE
-        ================================================= */}
+        {/* VOLTAGE */}
 
         <div className="card">
-
           <div className="card-head">
-
             <div>
-
               <h3 className="card-title">
                 Voltage
               </h3>
@@ -1143,60 +745,39 @@ export default function Monitoring({ selectedVaccine }) {
               <div className="card-sub">
                 AC supply monitoring
               </div>
-
             </div>
-
 
             <span
               className={`badge ${
-                !deviceConnected ||
-                voltageFailure
-                  ? "bad"
-                  : "ok"
+                voltageFailure ? "bad" : "ok"
               }`}
             >
-
-              {!deviceConnected
-                ? "OFFLINE"
-                : voltageFailure
+              {voltageFailure
                 ? "FAILURE"
-                : "LIVE"}
-
+                : deviceConnected
+                ? "LIVE"
+                : "SAVED"}
             </span>
-
           </div>
 
-
           <div className="sensor-value">
-
-            {!deviceConnected ||
-            voltageFailure ||
-            voltage === null
+            {voltageFailure || voltage === null
               ? "—"
               : voltage.toFixed(1)}
 
-            <small>
-              V
-            </small>
-
+            <small>V</small>
           </div>
-
         </div>
 
       </div>
 
 
-      {/* =================================================
-          FAILURE DETECTION
-      ================================================= */}
+      {/* FAILURE DETECTION */}
 
       <div className="card failure-card">
 
-
         <div className="card-head">
-
           <div>
-
             <h3 className="card-title">
               Failure Detection
             </h3>
@@ -1204,70 +785,40 @@ export default function Monitoring({ selectedVaccine }) {
             <div className="card-sub">
               Current status of critical monitoring sensors
             </div>
-
           </div>
-
-
-          {/* OVERALL FAILURE STATUS */}
 
           <span
             className={`badge ${
-              anyFailure
-                ? "bad"
-                : "ok"
+              anyFailure ? "bad" : "ok"
             }`}
           >
-
             {!deviceConnected
               ? "Device offline"
               : anyFailure
               ? "Failure detected"
               : "All systems normal"}
-
           </span>
-
         </div>
 
 
-        {/* =================================================
-            SENSOR FAILURE ITEMS
-        ================================================= */}
+        {/* SENSOR FAILURE ITEMS */}
 
         <div className="failure-grid">
 
-
-          {/* TEMPERATURE */}
-
           <FailureItem
             title="Temperature sensor"
-            failed={
-              !deviceConnected ||
-              temperatureFailure
-            }
+            failed={temperatureFailure}
           />
-
-
-          {/* VOLTAGE */}
 
           <FailureItem
             title="Voltage sensor"
-            failed={
-              !deviceConnected ||
-              voltageFailure
-            }
+            failed={voltageFailure}
           />
-
-
-          {/* DOOR */}
 
           <FailureItem
             title="Door sensor"
-            failed={
-              !deviceConnected ||
-              doorFailure
-            }
+            failed={doorFailure}
           />
-
 
         </div>
 

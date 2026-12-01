@@ -1,305 +1,311 @@
+
 import os
 import joblib
 import pandas as pd
 
 from xgboost import XGBClassifier
-
-from sklearn.metrics import (
-    accuracy_score,
-    classification_report
-)
+from sklearn.metrics import accuracy_score, classification_report
+from sklearn.model_selection import train_test_split
 
 from src.config import (
-    COOLING_MODEL_PATH,
-    PROCESSED_DATA_PATH
+    VACCINES,
+    PROCESSED_DATA_DIR,
+    COOLING_MODEL_PATHS,
 )
 
+
+# =========================================================
+# FEATURE COLUMNS
+# =========================================================
 
 FEATURES = [
     "inside_temp",
     "outside_temp",
-
     "inside_lag_1",
     "inside_lag_2",
     "inside_lag_5",
     "inside_lag_10",
-
     "outside_lag_1",
     "outside_lag_5",
-
     "inside_change_1",
     "inside_change_5",
-
     "outside_change_1",
     "outside_change_5",
-
     "hour",
-    "minute"
+    "minute",
 ]
 
+TARGET = "cooling_level"
 
-def train_cooling_model():
 
-    df = pd.read_csv(
-        PROCESSED_DATA_PATH
-    )
+# =========================================================
+# TRAIN VACCINE-SPECIFIC COOLING MODEL
+# =========================================================
 
-    # =====================================================
-    # REQUIRED DATA
-    # =====================================================
+def train_cooling_model(vaccine, df=None):
 
-    required = FEATURES + [
-        "cooling_level"
-    ]
+    vaccine = vaccine.upper()
+
+    if vaccine not in VACCINES:
+        raise ValueError(
+            f"Unknown vaccine: {vaccine}"
+        )
+
+    print("\n" + "=" * 60)
+    print(f" TRAINING COOLING MODEL: {vaccine}")
+    print("=" * 60)
+
+    # -----------------------------------------------------
+    # LOAD DATASET
+    # -----------------------------------------------------
+
+    if df is None:
+
+        data_path = os.path.join(
+            PROCESSED_DATA_DIR,
+            f"{vaccine.lower()}_training_data.csv"
+        )
+
+        if not os.path.exists(data_path):
+            raise FileNotFoundError(
+                f"Training dataset not found: {data_path}"
+            )
+
+        df = pd.read_csv(data_path)
+
+    if df.empty:
+        raise ValueError(
+            f"{vaccine}: Training dataset is empty."
+        )
+
+    # -----------------------------------------------------
+    # VALIDATE COLUMNS
+    # -----------------------------------------------------
+
+    required_columns = FEATURES + [TARGET]
 
     missing = [
-        column
-        for column in required
-        if column not in df.columns
+        col for col in required_columns
+        if col not in df.columns
     ]
 
     if missing:
-
         raise ValueError(
-            f"Missing cooling model columns: {missing}"
+            f"{vaccine}: Missing columns: {missing}"
         )
 
+    # -----------------------------------------------------
+    # CLEAN DATA
+    # -----------------------------------------------------
+
+    df = df.copy()
+
+    for column in required_columns:
+        df[column] = pd.to_numeric(
+            df[column],
+            errors="coerce"
+        )
 
     df = df.dropna(
-        subset=required
-    ).copy()
+        subset=required_columns
+    )
 
+    df = df[
+        df[TARGET].isin([0, 1, 2])
+    ].copy()
 
-    if df.empty:
-
+    if len(df) < 30:
         raise ValueError(
-            "No valid cooling training data."
+            f"{vaccine}: Need at least 30 usable rows. "
+            f"Available: {len(df)}"
         )
 
+    df[TARGET] = df[TARGET].astype(int)
 
-    # =====================================================
-    # CHECK COOLING CLASSES
-    # =====================================================
+    # -----------------------------------------------------
+    # CHECK CLASS DISTRIBUTION
+    # -----------------------------------------------------
 
-    classes = sorted(
-        df["cooling_level"]
-        .astype(int)
-        .unique()
-        .tolist()
-    )
+    class_counts = df[TARGET].value_counts().sort_index()
 
+    print("\nCooling-level distribution:")
+    print(class_counts)
 
-    print(
-        f"[COOLING MODEL] Classes found: {classes}"
-    )
-
-
-    # =====================================================
-    # ONE CLASS = CANNOT TRAIN CLASSIFIER
-    #
-    # Example:
-    # [1]
-    #
-    # XGBoost requires at least two classes.
-    # =====================================================
-
-    if len(classes) < 2:
-
+    if df[TARGET].nunique() < 2:
         raise ValueError(
-            "Cooling model requires at least "
-            "2 different cooling levels. "
-            f"Currently found: {classes}"
+            f"{vaccine}: At least two cooling classes "
+            "are required for training."
         )
 
+    # -----------------------------------------------------
+    # CHRONOLOGICAL TRAIN-TEST SPLIT
+    # -----------------------------------------------------
 
-    # =====================================================
-    # FEATURES / TARGET
-    # =====================================================
+    if "timestamp" in df.columns:
 
-    X = df[FEATURES]
-
-    y = (
-        df["cooling_level"]
-        .astype(int)
-    )
-
-
-    # =====================================================
-    # CHRONOLOGICAL SPLIT
-    # =====================================================
-
-    split = int(
-        len(df) * 0.8
-    )
-
-
-    if split <= 0 or split >= len(df):
-
-        raise ValueError(
-            "Not enough data for train/test split."
+        df["timestamp"] = pd.to_datetime(
+            df["timestamp"],
+            errors="coerce",
+            utc=True
         )
 
+        df = df.dropna(
+            subset=["timestamp"]
+        ).sort_values("timestamp")
 
-    X_train = X.iloc[:split]
-    X_test = X.iloc[split:]
+    split_index = int(len(df) * 0.8)
 
-    y_train = y.iloc[:split]
-    y_test = y.iloc[split:]
+    train_df = df.iloc[:split_index]
+    test_df = df.iloc[split_index:]
 
-
-    # =====================================================
-    # CHECK TRAINING CLASSES
-    #
-    # Important because chronological split can produce:
-    #
-    # train = [1]
-    # test  = [1, 2]
-    #
-    # which cannot train correctly.
-    # =====================================================
-
-    train_classes = sorted(
-        y_train.unique().tolist()
-    )
-
-
-    print(
-        f"[COOLING MODEL] Training classes: "
-        f"{train_classes}"
-    )
-
-
-    if len(train_classes) < 2:
-
+    if train_df[TARGET].nunique() < 2:
         raise ValueError(
-            "Cooling training split contains "
-            "only one class: "
-            f"{train_classes}. "
-            "Need at least two cooling levels."
+            f"{vaccine}: Training portion contains "
+            "fewer than two cooling classes. "
+            "Collect more representative data."
         )
 
+    if test_df.empty:
+        raise ValueError(
+            f"{vaccine}: Test dataset is empty."
+        )
 
-    # =====================================================
-    # MODEL
-    # =====================================================
+    X_train = train_df[FEATURES]
+    y_train = train_df[TARGET]
+
+    X_test = test_df[FEATURES]
+    y_test = test_df[TARGET]
+
+    # -----------------------------------------------------
+    # CREATE MODEL
+    # -----------------------------------------------------
 
     model = XGBClassifier(
-
-        n_estimators=300,
-
+        n_estimators=200,
+        max_depth=4,
         learning_rate=0.05,
-
-        max_depth=5,
-
         subsample=0.8,
-
         colsample_bytree=0.8,
-
-        objective="multi:softmax",
-
+        objective="multi:softprob",
         num_class=3,
-
         eval_metric="mlogloss",
-
-        random_state=42
+        random_state=42,
     )
 
-
-    # =====================================================
+    # -----------------------------------------------------
     # TRAIN
-    # =====================================================
+    # -----------------------------------------------------
+
+    print("\nTraining model...")
 
     model.fit(
         X_train,
         y_train
     )
 
+    # -----------------------------------------------------
+    # EVALUATE
+    # -----------------------------------------------------
 
-    # =====================================================
-    # TEST
-    # =====================================================
-
-    predictions = model.predict(
-        X_test
-    )
-
+    predictions = model.predict(X_test)
 
     accuracy = accuracy_score(
         y_test,
         predictions
     )
 
-
-    print()
     print(
-        "Cooling Model"
-    )
-    print(
-        "===================="
+        f"\n{vaccine} Accuracy: {accuracy * 100:.2f}%"
     )
 
-    print(
-        f"Accuracy: {accuracy:.3f}"
-    )
-
+    print("\nClassification Report:")
 
     print(
         classification_report(
             y_test,
             predictions,
+            labels=[0, 1, 2],
+            target_names=[
+                "OFF",
+                "LOW",
+                "HIGH"
+            ],
             zero_division=0
         )
     )
 
+    # -----------------------------------------------------
+    # SAVE MODEL
+    # -----------------------------------------------------
 
-    # =====================================================
-    # SAVE
-    # =====================================================
+    model_path = COOLING_MODEL_PATHS[vaccine]
 
-    model_directory = os.path.dirname(
-        COOLING_MODEL_PATH
+    os.makedirs(
+        os.path.dirname(model_path),
+        exist_ok=True
     )
-
-
-    if model_directory:
-
-        os.makedirs(
-            model_directory,
-            exist_ok=True
-        )
-
 
     joblib.dump(
         model,
-        COOLING_MODEL_PATH
+        model_path
     )
-
 
     print(
-        f"Model saved: "
-        f"{COOLING_MODEL_PATH}"
+        f"\nModel saved: {model_path}"
     )
 
+    print("=" * 60)
 
     return model
 
 
-def load_cooling_model():
+# =========================================================
+# LOAD VACCINE-SPECIFIC MODEL
+# =========================================================
 
-    return joblib.load(
-        COOLING_MODEL_PATH
-    )
+def load_cooling_model(vaccine):
+
+    vaccine = vaccine.upper()
+
+    if vaccine not in VACCINES:
+        raise ValueError(
+            f"Unknown vaccine: {vaccine}"
+        )
+
+    model_path = COOLING_MODEL_PATHS[vaccine]
+
+    if not os.path.exists(model_path):
+        raise FileNotFoundError(
+            f"Cooling model not found: {model_path}"
+        )
+
+    return joblib.load(model_path)
 
 
-def predict_cooling_level(
-    model,
-    feature_data
-):
+# =========================================================
+# PREDICT COOLING LEVEL
+# =========================================================
 
-    prediction = model.predict(
-        feature_data
-    )
+def predict_cooling_level(model, feature_data):
 
-    return int(
-        prediction[0]
-    )
+    if not isinstance(feature_data, pd.DataFrame):
+        feature_data = pd.DataFrame(
+            feature_data,
+            columns=FEATURES
+        )
+
+    missing = [
+        col for col in FEATURES
+        if col not in feature_data.columns
+    ]
+
+    if missing:
+        raise ValueError(
+            f"Missing prediction features: {missing}"
+        )
+
+    feature_data = feature_data[FEATURES]
+
+    prediction = model.predict(feature_data)
+
+    return int(prediction[0])

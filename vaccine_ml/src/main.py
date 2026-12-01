@@ -1,3 +1,4 @@
+
 import os
 from datetime import datetime, timezone
 
@@ -5,24 +6,21 @@ import pandas as pd
 
 from src.config import (
     MIN_HISTORY_READINGS,
-    COOLING_MODEL_PATH,
-    TEMPERATURE_MODEL_PATH
+    VACCINES,
+    TEMPERATURE_MODEL_PATHS
 )
 
 from src.data.preprocessing import create_features
 
-from src.models.cooling_model import (
-    FEATURES as COOLING_FEATURES
-)
-
 from src.models.temperature_model import (
+    FEATURES,
     load_temperature_model,
     predict_future_temperature
 )
 
 from src.control.controller import (
     cooling_action,
-    determine_ml_cooling_level,
+    determine_vaccine_cooling_level,
     determine_trend
 )
 
@@ -30,143 +28,143 @@ from src.auto_trainer import maybe_retrain
 
 
 # =========================================================
-# PREDICT
-#
-# ESP32
-#   ↓
-# Node Backend
-#   ↓
-# PostgreSQL history
-#   ↓
-# Feature generation
-#   ↓
-# Temperature ML model
-#   ↓
-# 20 future predictions
-#   ↓
-# ML cooling decision
-#   ↓
-# ESP32
-#
-# IMPORTANT:
-#
-# CURRENT TEMPERATURE DOES NOT STOP ML PREDICTION.
-#
-# Even if current temperature is > 12°C,
-# we still generate the 20-point forecast.
-#
-# Cooling decision is made AFTER seeing the forecast.
+# NORMALIZE VACCINE
 # =========================================================
 
-def predict(
-    inside_temp,
-    outside_temp,
-    history=None
+def normalize_vaccine(vaccine):
+
+    if vaccine is None:
+        raise ValueError("Please select a vaccine.")
+
+    vaccine = str(vaccine).strip().upper()
+
+    vaccine = vaccine.replace(" ", "_").replace("-", "_")
+
+    aliases = {
+        "HEPATITISB": "HEPATITIS_B",
+        "HEPATITIS_B": "HEPATITIS_B",
+        "PENTA": "PENTAVALENT"
+    }
+
+    vaccine = aliases.get(vaccine, vaccine)
+
+    if vaccine not in VACCINES:
+        raise ValueError(
+            f"Unsupported vaccine: {vaccine}"
+        )
+
+    return vaccine
+
+
+# =========================================================
+# PREPARE HISTORY
+# =========================================================
+
+def prepare_history(
+    history,
+    vaccine,
+    session_id=None
 ):
 
-    # =====================================================
-    # NORMALIZE INPUT
-    # =====================================================
-
-    if history is None:
-        history = []
-
-
-    inside_temp = float(
-        inside_temp
-    )
-
-    outside_temp = float(
-        outside_temp
-    )
-
-
-    # =====================================================
-    # AUTOMATIC TRAINING
-    #
-    # Latest history is passed to auto trainer.
-    # =====================================================
-
-    try:
-
-        maybe_retrain(
-            history
-        )
-
-    except Exception as e:
-
-        print(
-            "[AUTO TRAIN] Trigger error:",
-            str(e)
-        )
-
-
-    # =====================================================
-    # CONVERT HISTORY
-    #
-    # IMPORTANT:
-    #
-    # ALL valid temperature readings are used.
-    #
-    # We do NOT remove readings above 12°C.
-    #
-    # This is important because the ML model should learn
-    # warming/cooling behavior across the complete range.
-    # =====================================================
-
     history_rows = []
-
 
     for item in history:
 
         try:
 
+            # ---------------------------------------------
+            # VACCINE FILTER
+            # ---------------------------------------------
+
+            item_vaccine = (
+                item.get("vaccine_code")
+                or item.get("vaccine")
+                or item.get("vaccine_id")
+            )
+
+            if item_vaccine is None:
+                continue
+
+            try:
+                item_vaccine = normalize_vaccine(
+                    item_vaccine
+                )
+
+            except ValueError:
+                continue
+
+            if item_vaccine != vaccine:
+                continue
+
+            # ---------------------------------------------
+            # SESSION FILTER
+            # ---------------------------------------------
+
+            item_session = item.get("session_id")
+
+            if session_id is not None:
+
+                if item_session is None:
+                    continue
+
+                if str(item_session) != str(session_id):
+                    continue
+
+            # ---------------------------------------------
+            # TIMESTAMP
+            # ---------------------------------------------
+
+            timestamp_value = (
+                item.get("timestamp")
+                or item.get("recorded_at")
+            )
+
             timestamp = pd.to_datetime(
-                item.get("timestamp"),
+                timestamp_value,
                 errors="coerce",
                 utc=True
             )
 
-
             if pd.isna(timestamp):
-
                 continue
 
+            timestamp = timestamp.tz_localize(None)
 
-            timestamp = (
-                timestamp
-                .tz_localize(None)
-            )
-
+            # ---------------------------------------------
+            # TEMPERATURE VALUES
+            # ---------------------------------------------
 
             inside_value = float(
-                item.get("inside_temp")
+                item.get(
+                    "inside_temp",
+                    item.get("inside_temperature")
+                )
             )
-
 
             outside_value = float(
-                item.get("outside_temp")
+                item.get(
+                    "outside_temp",
+                    item.get("outside_temperature")
+                )
             )
 
+            if not (
+                pd.notna(inside_value)
+                and pd.notna(outside_value)
+            ):
+                continue
 
             history_rows.append({
 
-                "timestamp":
-                    timestamp,
+                "timestamp": timestamp,
 
-                "inside_temp":
-                    inside_value,
+                "inside_temp": inside_value,
 
-                "outside_temp":
-                    outside_value,
+                "outside_temp": outside_value,
 
-                # IMPORTANT:
-                # Everything is usable ML history.
-                "mode":
-                    "ML_CONTROL"
+                "mode": "ML_CONTROL"
 
             })
-
 
         except (
             TypeError,
@@ -175,747 +173,63 @@ def predict(
 
             continue
 
+    return history_rows
 
-    # =====================================================
-    # CURRENT READING
-    # =====================================================
 
-    current_timestamp = (
-        datetime.now(
-            timezone.utc
-        )
-        .replace(
-            tzinfo=None
-        )
+# =========================================================
+# CREATE STANDARD RESPONSE
+# =========================================================
+
+def make_response(
+    inside_temp,
+    outside_temp,
+    vaccine,
+    history_count,
+    status,
+    future_temperatures=None,
+    message=None
+):
+
+    if future_temperatures is None:
+        future_temperatures = []
+
+    # ---------------------------------------------
+    # VACCINE-SPECIFIC COOLING DECISION
+    # ---------------------------------------------
+
+    level = determine_vaccine_cooling_level(
+        inside_temp,
+        future_temperatures,
+        vaccine
     )
 
-
-    current = pd.DataFrame([{
-
-        "timestamp":
-            current_timestamp,
-
-        "inside_temp":
-            inside_temp,
-
-        "outside_temp":
-            outside_temp,
-
-        "mode":
-            "ML_CONTROL"
-
-    }])
-
-
-    # =====================================================
-    # COMBINE HISTORY + CURRENT
-    # =====================================================
-
-    if history_rows:
-
-        history_df = pd.DataFrame(
-            history_rows
-        )
-
-
-        full_history = pd.concat(
-
-            [
-                history_df,
-                current
-            ],
-
-            ignore_index=True
-
-        )
-
-    else:
-
-        full_history = current.copy()
-
-
-    # =====================================================
-    # SORT CHRONOLOGICALLY
-    # =====================================================
-
-    full_history = (
-
-        full_history
-
-        .sort_values(
-            "timestamp"
-        )
-
-        .reset_index(
-            drop=True
-        )
-
-    )
-
-
-    history_count = len(
-        full_history
-    )
-
-
-    # =====================================================
-    # NOT ENOUGH HISTORY
-    #
-    # Need enough readings to create lag features.
-    # =====================================================
-
-    if history_count < MIN_HISTORY_READINGS:
-
-        level = determine_ml_cooling_level(
-
-            inside_temp,
-
-            []
-
-        )
-
-
-        action = cooling_action(
-            level
-        )
-
-
-        if level == 0:
-
-            risk = "low"
-
-        elif level == 1:
-
-            risk = "medium"
-
-        else:
-
-            risk = "high"
-
-
-        return {
-
-            "inside_temperature":
-                inside_temp,
-
-            "outside_temperature":
-                outside_temp,
-
-            "mode":
-                "ML_CONTROL",
-
-            "prediction_status":
-                "COLLECTING_HISTORY",
-
-            "history_count":
-                history_count,
-
-            "required_history":
-                MIN_HISTORY_READINGS,
-
-            "cooling_level":
-                int(level),
-
-            "cooling_decision":
-                action.get(
-                    "cooling_decision",
-                    "OFF"
-                ),
-
-            "peltier":
-                action.get(
-                    "peltier",
-                    "OFF"
-                ),
-
-            "fan":
-                action.get(
-                    "fan",
-                    "OFF"
-                ),
-
-            "future_temperatures":
-                [],
-
-            "trend":
-                "STABLE",
-
-            "risk":
-                risk
-
-        }
-
-
-    # =====================================================
-    # TEMPERATURE MODEL CHECK
-    #
-    # Cooling model is NOT required to generate the
-    # future temperature forecast.
-    #
-    # Temperature model is the important model here.
-    # =====================================================
-
-    temperature_model_valid = (
-
-        os.path.isfile(
-            TEMPERATURE_MODEL_PATH
-        )
-
-        and
-
-        os.path.getsize(
-            TEMPERATURE_MODEL_PATH
-        ) > 0
-
-    )
-
-
-    if not temperature_model_valid:
-
-        level = determine_ml_cooling_level(
-
-            inside_temp,
-
-            []
-
-        )
-
-
-        action = cooling_action(
-            level
-        )
-
-
-        if level == 0:
-
-            risk = "low"
-
-        elif level == 1:
-
-            risk = "medium"
-
-        else:
-
-            risk = "high"
-
-
-        return {
-
-            "inside_temperature":
-                inside_temp,
-
-            "outside_temperature":
-                outside_temp,
-
-            "mode":
-                "ML_CONTROL",
-
-            "prediction_status":
-                "MODEL_NOT_TRAINED",
-
-            "history_count":
-                history_count,
-
-            "cooling_level":
-                int(level),
-
-            "cooling_decision":
-                action.get(
-                    "cooling_decision",
-                    "OFF"
-                ),
-
-            "peltier":
-                action.get(
-                    "peltier",
-                    "OFF"
-                ),
-
-            "fan":
-                action.get(
-                    "fan",
-                    "OFF"
-                ),
-
-            "future_temperatures":
-                [],
-
-            "trend":
-                "STABLE",
-
-            "risk":
-                risk,
-
-            "message":
-                "Temperature model is not trained yet."
-
-        }
-
-
-    # =====================================================
-    # CREATE FEATURES
-    #
-    # This creates:
-    #
-    # inside_lag_1
-    # inside_lag_2
-    # inside_lag_5
-    # inside_lag_10
-    #
-    # and all other ML features.
-    # =====================================================
-
-    feature_history = create_features(
-        full_history
-    )
-
-
-    # =====================================================
-    # KEEP ONLY ROWS WITH REQUIRED FEATURES
-    # =====================================================
-
-    available_features = [
-
-        feature
-
-        for feature in COOLING_FEATURES
-
-        if feature in feature_history.columns
-
-    ]
-
-
-    # -----------------------------------------------------
-    # Safety check
-    # -----------------------------------------------------
-
-    missing_features = [
-
-        feature
-
-        for feature in COOLING_FEATURES
-
-        if feature not in feature_history.columns
-
-    ]
-
-
-    if missing_features:
-
-        print(
-            "[ML] Missing features:",
-            missing_features
-        )
-
-
-        return {
-
-            "inside_temperature":
-                inside_temp,
-
-            "outside_temperature":
-                outside_temp,
-
-            "mode":
-                "ML_CONTROL",
-
-            "prediction_status":
-                "FEATURE_ERROR",
-
-            "history_count":
-                history_count,
-
-            "cooling_level":
-                0,
-
-            "cooling_decision":
-                "OFF",
-
-            "peltier":
-                "OFF",
-
-            "fan":
-                "OFF",
-
-            "future_temperatures":
-                [],
-
-            "trend":
-                "STABLE",
-
-            "risk":
-                "unknown",
-
-            "message":
-                "Required ML features are missing."
-
-        }
-
-
-    feature_history = (
-
-        feature_history
-
-        .dropna(
-            subset=available_features
-        )
-
-    )
-
-
-    # =====================================================
-    # FEATURE HISTORY NOT READY
-    # =====================================================
-
-    if feature_history.empty:
-
-        level = determine_ml_cooling_level(
-
-            inside_temp,
-
-            []
-
-        )
-
-
-        action = cooling_action(
-            level
-        )
-
-
-        if level == 0:
-
-            risk = "low"
-
-        elif level == 1:
-
-            risk = "medium"
-
-        else:
-
-            risk = "high"
-
-
-        return {
-
-            "inside_temperature":
-                inside_temp,
-
-            "outside_temperature":
-                outside_temp,
-
-            "mode":
-                "ML_CONTROL",
-
-            "prediction_status":
-                "COLLECTING_HISTORY",
-
-            "history_count":
-                history_count,
-
-            "required_history":
-                MIN_HISTORY_READINGS,
-
-            "cooling_level":
-                int(level),
-
-            "cooling_decision":
-                action.get(
-                    "cooling_decision",
-                    "OFF"
-                ),
-
-            "peltier":
-                action.get(
-                    "peltier",
-                    "OFF"
-                ),
-
-            "fan":
-                action.get(
-                    "fan",
-                    "OFF"
-                ),
-
-            "future_temperatures":
-                [],
-
-            "trend":
-                "STABLE",
-
-            "risk":
-                risk
-
-        }
-
-
-    # =====================================================
-    # LATEST FEATURE ROW
-    # =====================================================
-
-    latest = (
-
-        feature_history
-
-        .iloc[
-            -1:
-        ]
-
-    )
-
-
-    # =====================================================
-    # INPUT FOR TEMPERATURE MODEL
-    #
-    # The temperature model uses the same feature set.
-    # =====================================================
-
-    X = latest[
-        available_features
-    ]
-
-
-    # =====================================================
-    # LOAD TEMPERATURE MODEL
-    # =====================================================
-
-    try:
-
-        temperature_model = (
-            load_temperature_model()
-        )
-
-    except Exception as e:
-
-        print(
-            "[ML] Temperature model load failed:",
-            str(e)
-        )
-
-
-        return {
-
-            "inside_temperature":
-                inside_temp,
-
-            "outside_temperature":
-                outside_temp,
-
-            "mode":
-                "ML_CONTROL",
-
-            "prediction_status":
-                "MODEL_LOAD_ERROR",
-
-            "history_count":
-                history_count,
-
-            "cooling_level":
-                0,
-
-            "cooling_decision":
-                "OFF",
-
-            "peltier":
-                "OFF",
-
-            "fan":
-                "OFF",
-
-            "future_temperatures":
-                [],
-
-            "trend":
-                "STABLE",
-
-            "risk":
-                "unknown",
-
-            "message":
-                str(e)
-
-        }
-
-
-    # =====================================================
-    # 20 FUTURE TEMPERATURE PREDICTIONS
-    #
-    # IMPORTANT:
-    #
-    # THIS RUNS REGARDLESS OF CURRENT TEMPERATURE.
-    #
-    # Current = 8°C
-    # Current = 12°C
-    # Current = 15°C
-    #
-    # All can be forecasted.
-    # =====================================================
-
-    try:
-
-        future_temperatures = (
-
-            predict_future_temperature(
-
-                temperature_model,
-
-                X
-
-            )
-
-        )
-
-
-    except Exception as e:
-
-        print(
-            "[ML] Future temperature prediction failed:",
-            str(e)
-        )
-
-
-        return {
-
-            "inside_temperature":
-                inside_temp,
-
-            "outside_temperature":
-                outside_temp,
-
-            "mode":
-                "ML_CONTROL",
-
-            "prediction_status":
-                "PREDICTION_ERROR",
-
-            "history_count":
-                history_count,
-
-            "cooling_level":
-                0,
-
-            "cooling_decision":
-                "OFF",
-
-            "peltier":
-                "OFF",
-
-            "fan":
-                "OFF",
-
-            "future_temperatures":
-                [],
-
-            "trend":
-                "STABLE",
-
-            "risk":
-                "unknown",
-
-            "message":
-                str(e)
-
-        }
-
-
-    # =====================================================
-    # CLEAN PREDICTIONS
-    # =====================================================
-
-    future_temperatures = [
-
-        round(
-            float(value),
-            2
-        )
-
-        for value in future_temperatures
-
-        if value is not None
-
-    ]
-
-
-    # =====================================================
-    # TREND
-    # =====================================================
+    action = cooling_action(level)
+
+    # ---------------------------------------------
+    # TEMPERATURE TREND
+    # ---------------------------------------------
 
     trend = determine_trend(
-
         inside_temp,
-
         future_temperatures
-
     )
 
-
-    # =====================================================
-    # ML COOLING DECISION
-    #
-    # THIS IS THE IMPORTANT PART.
-    #
-    # Decision uses:
-    #
-    # CURRENT TEMPERATURE
-    # +
-    # FUTURE ML PREDICTIONS
-    #
-    # Example:
-    #
-    # Current = 12
-    # Future max = 15
-    #
-    # → Level 2
-    #
-    # Current = 11
-    # Future min = 8
-    #
-    # → Level 1
-    #
-    # Current = 7
-    # Future = 5
-    #
-    # → Level 0
-    # =====================================================
-
-    level = determine_ml_cooling_level(
-
-        inside_temp,
-
-        future_temperatures
-
-    )
-
-
-    # =====================================================
-    # COOLING ACTION
-    # =====================================================
-
-    action = cooling_action(
-        level
-    )
-
-
-    # =====================================================
+    # ---------------------------------------------
     # RISK
-    # =====================================================
+    # ---------------------------------------------
 
     if level == 0:
-
         risk = "low"
 
     elif level == 1:
-
         risk = "medium"
 
     else:
-
         risk = "high"
 
-
-    # =====================================================
-    # FORECAST MIN / MAX
-    # =====================================================
+    # ---------------------------------------------
+    # FORECAST MINIMUM AND MAXIMUM
+    # ---------------------------------------------
 
     if future_temperatures:
 
@@ -930,93 +244,413 @@ def predict(
     else:
 
         forecast_min = None
-
         forecast_max = None
 
+    # ---------------------------------------------
+    # FINAL RESPONSE
+    # ---------------------------------------------
+
+    response = {
+
+        "vaccine": vaccine,
+
+        "target_min": VACCINES[vaccine]["min_temperature"],
+        "target_max": VACCINES[vaccine]["max_temperature"],
+
+        "inside_temperature": inside_temp,
+
+        "outside_temperature": outside_temp,
+
+        "mode": "ML_CONTROL",
+
+        "prediction_status": status,
+
+        "history_count": history_count,
+
+        "cooling_level": int(level),
+
+        "cooling_decision": action["cooling_decision"],
+
+        "peltier": action["peltier"],
+
+        "fan": action["fan"],
+
+        "risk": risk,
+
+        "future_temperatures": future_temperatures,
+
+        "trend": trend,
+
+        "forecast_min": (
+            round(forecast_min, 2)
+            if forecast_min is not None
+            else None
+        ),
+
+        "forecast_max": (
+            round(forecast_max, 2)
+            if forecast_max is not None
+            else None
+        ),
+
+        "future_points": len(
+            future_temperatures
+        ),
+
+        "forecast_minutes": len(
+            future_temperatures
+        ) * 10
+
+    }
+
+    if message:
+        response["message"] = message
+
+    return response
+
+
+# =========================================================
+# MAIN PREDICTION FUNCTION
+# =========================================================
+
+def predict(
+    inside_temp,
+    outside_temp,
+    vaccine,
+    history=None,
+    session_id=None
+):
+
+    # =====================================================
+    # NORMALIZE INPUT
+    # =====================================================
+
+    if history is None:
+        history = []
+
+    inside_temp = float(inside_temp)
+
+    outside_temp = float(outside_temp)
+
+    vaccine = normalize_vaccine(vaccine)
+
+    # =====================================================
+    # AUTOMATIC TRAINING
+    # =====================================================
+
+    try:
+
+        maybe_retrain(
+            history,
+            vaccine
+        )
+
+    except Exception as e:
+
+        print(
+            "[AUTO TRAIN] Trigger error:",
+            str(e)
+        )
+
+    # =====================================================
+    # PREPARE VACCINE AND SESSION HISTORY
+    # =====================================================
+
+    history_rows = prepare_history(
+        history,
+        vaccine,
+        session_id
+    )
+
+    # =====================================================
+    # ADD CURRENT READING
+    # =====================================================
+
+    current_timestamp = datetime.now(
+        timezone.utc
+    ).replace(
+        tzinfo=None
+    )
+
+    current = pd.DataFrame([{
+
+        "timestamp": current_timestamp,
+
+        "inside_temp": inside_temp,
+
+        "outside_temp": outside_temp,
+
+        "mode": "ML_CONTROL"
+
+    }])
+
+    # =====================================================
+    # COMBINE HISTORY AND CURRENT READING
+    # =====================================================
+
+    if history_rows:
+
+        history_df = pd.DataFrame(
+            history_rows
+        )
+
+        full_history = pd.concat(
+            [
+                history_df,
+                current
+            ],
+            ignore_index=True
+        )
+
+    else:
+
+        full_history = current.copy()
+
+    full_history = (
+        full_history
+        .sort_values("timestamp")
+        .reset_index(drop=True)
+    )
+
+    history_count = len(full_history)
+
+    # =====================================================
+    # CHECK HISTORY
+    # =====================================================
+
+    if history_count < MIN_HISTORY_READINGS:
+
+        return make_response(
+            inside_temp,
+            outside_temp,
+            vaccine,
+            history_count,
+            "COLLECTING_HISTORY",
+            message=(
+                "Collecting sensor readings before "
+                "starting temperature prediction."
+            )
+        )
+
+    # =====================================================
+    # CHECK VACCINE-SPECIFIC MODEL
+    # =====================================================
+
+    temperature_model_path = (
+        TEMPERATURE_MODEL_PATHS[vaccine]
+    )
+
+    temperature_model_valid = (
+
+        os.path.isfile(
+            temperature_model_path
+        )
+
+        and
+
+        os.path.getsize(
+            temperature_model_path
+        ) > 0
+
+    )
+
+    if not temperature_model_valid:
+
+        return make_response(
+            inside_temp,
+            outside_temp,
+            vaccine,
+            history_count,
+            "MODEL_NOT_TRAINED",
+            message=(
+                f"The temperature model for {vaccine} "
+                "has not been trained yet."
+            )
+        )
+
+    # =====================================================
+    # CREATE FEATURES
+    # =====================================================
+
+    try:
+
+        feature_history = create_features(
+            full_history
+        )
+
+    except Exception as e:
+
+        print(
+            "[ML] Feature generation failed:",
+            str(e)
+        )
+
+        return make_response(
+            inside_temp,
+            outside_temp,
+            vaccine,
+            history_count,
+            "FEATURE_ERROR",
+            message=str(e)
+        )
+
+    # =====================================================
+    # CHECK REQUIRED FEATURES
+    # =====================================================
+
+    missing_features = [
+
+        feature
+
+        for feature in FEATURES
+
+        if feature not in feature_history.columns
+
+    ]
+
+    if missing_features:
+
+        return make_response(
+            inside_temp,
+            outside_temp,
+            vaccine,
+            history_count,
+            "FEATURE_ERROR",
+            message=(
+                "Missing ML features: "
+                + ", ".join(missing_features)
+            )
+        )
+
+    # =====================================================
+    # REMOVE ROWS WITH MISSING FEATURES
+    # =====================================================
+
+    feature_history = feature_history.dropna(
+        subset=FEATURES
+    )
+
+    if feature_history.empty:
+
+        return make_response(
+            inside_temp,
+            outside_temp,
+            vaccine,
+            history_count,
+            "COLLECTING_HISTORY",
+            message=(
+                "Not enough valid readings to generate "
+                "ML features."
+            )
+        )
+
+    # =====================================================
+    # GET LATEST FEATURE ROW
+    # =====================================================
+
+    latest = feature_history.iloc[-1:]
+
+    X = latest[FEATURES]
+
+    # =====================================================
+    # LOAD VACCINE-SPECIFIC TEMPERATURE MODEL
+    # =====================================================
+
+    try:
+
+        temperature_model = load_temperature_model(
+            vaccine
+        )
+
+    except Exception as e:
+
+        print(
+            "[ML] Temperature model load failed:",
+            str(e)
+        )
+
+        return make_response(
+            inside_temp,
+            outside_temp,
+            vaccine,
+            history_count,
+            "MODEL_LOAD_ERROR",
+            message=str(e)
+        )
+
+    # =====================================================
+    # PREDICT FUTURE TEMPERATURES
+    # =====================================================
+
+    try:
+
+        future_temperatures = predict_future_temperature(
+            temperature_model,
+            X
+        )
+
+    except Exception as e:
+
+        print(
+            "[ML] Future prediction failed:",
+            str(e)
+        )
+
+        return make_response(
+            inside_temp,
+            outside_temp,
+            vaccine,
+            history_count,
+            "PREDICTION_ERROR",
+            message=str(e)
+        )
+
+    # =====================================================
+    # CLEAN FUTURE PREDICTIONS
+    # =====================================================
+
+    cleaned_predictions = []
+
+    for value in future_temperatures:
+
+        try:
+
+            value = float(value)
+
+            if pd.isna(value):
+                continue
+
+            cleaned_predictions.append(
+                round(value, 2)
+            )
+
+        except (
+            TypeError,
+            ValueError
+        ):
+
+            continue
+
+    if not cleaned_predictions:
+
+        return make_response(
+            inside_temp,
+            outside_temp,
+            vaccine,
+            history_count,
+            "PREDICTION_ERROR",
+            message="The model returned no valid predictions."
+        )
 
     # =====================================================
     # FINAL RESPONSE
     # =====================================================
 
-    return {
-
-        "inside_temperature":
-            inside_temp,
-
-        "outside_temperature":
-            outside_temp,
-
-        "mode":
-            "ML_CONTROL",
-
-        "prediction_status":
-            "ACTIVE",
-
-        "history_count":
-            history_count,
-
-        "cooling_level":
-            int(level),
-
-        "cooling_decision":
-            action.get(
-                "cooling_decision",
-                "OFF"
-            ),
-
-        "peltier":
-            action.get(
-                "peltier",
-                "OFF"
-            ),
-
-        "fan":
-            action.get(
-                "fan",
-                "OFF"
-            ),
-
-        "risk":
-            risk,
-
-        "future_temperatures":
-            future_temperatures,
-
-        "trend":
-            trend,
-
-        "forecast_min":
-            (
-                round(
-                    forecast_min,
-                    2
-                )
-
-                if forecast_min is not None
-
-                else None
-            ),
-
-        "forecast_max":
-            (
-                round(
-                    forecast_max,
-                    2
-                )
-
-                if forecast_max is not None
-
-                else None
-            ),
-
-        "future_points":
-            len(
-                future_temperatures
-            ),
-
-        "forecast_minutes":
-            len(
-                future_temperatures
-            ) * 5
-
-    }
+    return make_response(
+        inside_temp,
+        outside_temp,
+        vaccine,
+        history_count,
+        "ACTIVE",
+        cleaned_predictions
+    )

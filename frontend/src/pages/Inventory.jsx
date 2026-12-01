@@ -276,7 +276,7 @@ export default function Inventory({ selectedVaccine }) {
       const payload = {
         vaccine: vaccineName,
         type,
-        quantity,
+        qty: quantity,
       };
 
       await addInventoryLog(payload);

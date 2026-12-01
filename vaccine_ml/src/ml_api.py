@@ -1,217 +1,206 @@
+
 from flask import Flask, request, jsonify
-import sys
-import os
-
-# =========================================================
-# PROJECT ROOT
-# =========================================================
-
-BASE_DIR = os.path.dirname(
-    os.path.dirname(
-        os.path.abspath(__file__)
-    )
-)
-
-if BASE_DIR not in sys.path:
-    sys.path.insert(0, BASE_DIR)
-
+from flask_cors import CORS
 
 from src.main import predict
 
 
+# =========================================================
+# FLASK APPLICATION
+# =========================================================
+
 app = Flask(__name__)
+
+CORS(app)
 
 
 # =========================================================
 # HEALTH CHECK
 # =========================================================
 
-@app.route(
-    "/health",
-    methods=["GET"]
-)
+@app.route("/", methods=["GET"])
+def home():
+
+    return jsonify({
+
+        "success": True,
+
+        "service": "Vaccine Cold Chain ML API",
+
+        "status": "running"
+
+    })
+
+
+@app.route("/health", methods=["GET"])
 def health():
 
     return jsonify({
-        "status": "ok",
-        "service": "vaccine-ml"
+
+        "success": True,
+
+        "status": "healthy"
+
     })
 
 
 # =========================================================
-# PREDICTION
-#
-# Node Backend
-#      ↓
-# Current sensor values
-#      +
-# Recent PostgreSQL history
-#      ↓
-# Flask ML
+# ML PREDICTION API
 # =========================================================
 
-@app.route(
-    "/predict",
-    methods=["POST"]
-)
-def prediction():
+@app.route("/predict", methods=["POST"])
+def predict_route():
 
     try:
 
-        data = request.get_json()
-
-
         # -------------------------------------------------
-        # Validate JSON
+        # GET REQUEST DATA
         # -------------------------------------------------
 
-        if not data:
-
-            return jsonify({
-                "error":
-                    "No JSON data received"
-            }), 400
-
-
-        # -------------------------------------------------
-        # Current inside temperature
-        # -------------------------------------------------
+        data = request.get_json(silent=True) or {}
 
         inside_temp = data.get(
             "inside_temperature",
             data.get("inside_temp")
         )
 
-
-        # -------------------------------------------------
-        # Current outside temperature
-        # -------------------------------------------------
-
         outside_temp = data.get(
             "outside_temperature",
             data.get("outside_temp")
         )
 
+        vaccine = data.get("vaccine")
 
-        # -------------------------------------------------
-        # Required validation
-        # -------------------------------------------------
-
-        if inside_temp is None:
-
-            return jsonify({
-                "error":
-                    "inside_temperature is required"
-            }), 400
-
-
-        if outside_temp is None:
-
-            return jsonify({
-                "error":
-                    "outside_temperature is required"
-            }), 400
-
-
-        # -------------------------------------------------
-        # Convert sensor values
-        # -------------------------------------------------
-
-        inside_temp = float(
-            inside_temp
-        )
-
-        outside_temp = float(
-            outside_temp
-        )
-
-
-        # -------------------------------------------------
-        # Recent sensor history
-        #
-        # This comes from Node backend.
-        # Node gets it from PostgreSQL.
-        # -------------------------------------------------
+        session_id = data.get("session_id")
 
         history = data.get(
             "history",
             []
         )
 
+        # -------------------------------------------------
+        # VALIDATE REQUIRED INPUTS
+        # -------------------------------------------------
 
-        if not isinstance(
-            history,
-            list
-        ):
+        if inside_temp is None:
 
-            history = []
+            return jsonify({
 
+                "success": False,
+
+                "error": "Inside temperature is required."
+
+            }), 400
+
+        if outside_temp is None:
+
+            return jsonify({
+
+                "success": False,
+
+                "error": "Outside temperature is required."
+
+            }), 400
+
+        if vaccine is None:
+
+            return jsonify({
+
+                "success": False,
+
+                "error": "Vaccine selection is required."
+
+            }), 400
+
+        if not isinstance(history, list):
+
+            return jsonify({
+
+                "success": False,
+
+                "error": "History must be a list."
+
+            }), 400
 
         # -------------------------------------------------
-        # Run ML prediction
+        # CONVERT TEMPERATURE VALUES
+        # -------------------------------------------------
+
+        try:
+
+            inside_temp = float(inside_temp)
+
+            outside_temp = float(outside_temp)
+
+        except (TypeError, ValueError):
+
+            return jsonify({
+
+                "success": False,
+
+                "error": "Invalid temperature values."
+
+            }), 400
+
+        # -------------------------------------------------
+        # RUN ML PREDICTION
         # -------------------------------------------------
 
         result = predict(
 
-            inside_temp=
-                inside_temp,
+            inside_temp=inside_temp,
 
-            outside_temp=
-                outside_temp,
+            outside_temp=outside_temp,
 
-            history=
-                history
+            vaccine=vaccine,
+
+            history=history,
+
+            session_id=session_id
 
         )
-
 
         # -------------------------------------------------
-        # Return prediction
+        # RETURN PREDICTION
         # -------------------------------------------------
-
-        return jsonify(
-            result
-        )
-
-
-    except ValueError as e:
-
-        print(
-            "Invalid sensor value:",
-            str(e)
-        )
 
         return jsonify({
 
-            "error":
-                "Invalid sensor data",
+            "success": True,
 
-            "message":
-                str(e)
+            **result
+
+        }), 200
+
+    except ValueError as error:
+
+        return jsonify({
+
+            "success": False,
+
+            "error": str(error)
 
         }), 400
 
+    except Exception as error:
 
-    except Exception as e:
-
-        print(
-            "Prediction error:",
-            str(e)
+        app.logger.exception(
+            "ML prediction failed"
         )
 
         return jsonify({
 
-            "error":
-                "Prediction failed",
+            "success": False,
 
-            "message":
-                str(e)
+            "error": "ML prediction failed.",
+
+            "details": str(error)
 
         }), 500
 
 
 # =========================================================
-# LOCAL DEVELOPMENT
+# LOCAL DEVELOPMENT SERVER
 # =========================================================
 
 if __name__ == "__main__":
@@ -220,8 +209,8 @@ if __name__ == "__main__":
 
         host="0.0.0.0",
 
-        port=8000,
+        port=5000,
 
-        debug=True
+        debug=False
 
     )

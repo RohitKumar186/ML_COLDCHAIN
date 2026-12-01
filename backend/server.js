@@ -8,6 +8,7 @@ import express from "express";
 import cors from "cors";
 
 import "./src/db/pool.js";
+import sessionsRouter from "./src/routes/sessions.js";
 
 import esp32Router from "./src/routes/esp32.js";
 import monitoringRouter from "./src/routes/monitoring.js";
@@ -98,6 +99,7 @@ app.use("/api/esp32", esp32Router);
 // =========================================================
 
 app.use("/api/vaccines", vaccineRouter);
+app.use("/api/sessions", sessionsRouter);
 
 // =========================================================
 // ROOT

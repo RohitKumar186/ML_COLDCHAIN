@@ -1,7 +1,7 @@
 
 const API_BASE = (
   import.meta.env.VITE_API_BASE ||
-  "https://cold-chain-backend-8e6c.onrender.com/api"
+  "http://localhost:4000/api"
 ).replace(/\/+$/, "");
 
 // =========================================================

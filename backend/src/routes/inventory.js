@@ -1,164 +1,192 @@
+
 import { Router } from "express";
 import pool from "../db/pool.js";
 
 const router = Router();
 
-/* =========================================================
-   GET /api/inventory
-   Get all inventory transactions
-========================================================= */
-
+// GET /api/inventory - Fetch all inventory transactions
 router.get("/", async (req, res) => {
   try {
-    const result = await pool.query(`
-      SELECT
-        id,
-        vaccine,
-        transaction_type AS type,
-        quantity AS qty,
-        date_time AS time,
-        device_id AS device,
-        created_at
-      FROM inventory_transactions
-      ORDER BY date_time DESC, id DESC
-    `);
+    const result = await pool.query(
+      `SELECT
+         id,
+         vaccine_id AS "vaccineId",
+         vaccine,
+         quantity AS qty,
+         transaction_type AS type,
+         date_time AS time,
+         device_id AS device
+       FROM inventory_transactions
+       ORDER BY date_time DESC, id DESC`
+    );
 
-    res.json({
-      logs: result.rows,
+    return res.json({
+      success: true,
+      count: result.rowCount,
+      inventory: result.rows,
     });
   } catch (error) {
-    console.error("GET /api/inventory error:", error);
-
-    res.status(500).json({
-      error: "Failed to fetch inventory records",
+    console.error("GET inventory error:", error);
+    return res.status(500).json({
+      error: "Unable to fetch inventory.",
     });
   }
 });
 
-
-/* =========================================================
-   POST /api/inventory
-   Add stock-in / stock-out transaction
-
-   Date and time are generated automatically by PostgreSQL.
-========================================================= */
-
+// POST /api/inventory - Add stock-in or stock-out transaction
 router.post("/", async (req, res) => {
+  const { vaccineId, vaccine, qty, type } = req.body;
+  const quantity = Number(qty);
+
+  if (!Number.isSafeInteger(quantity) || quantity <= 0) {
+    return res.status(400).json({
+      error: "Quantity must be a positive whole number.",
+    });
+  }
+
+  if (!["in", "out"].includes(type)) {
+    return res.status(400).json({
+      error: "Transaction type must be 'in' or 'out'.",
+    });
+  }
+
+  if (!vaccineId && !vaccine) {
+    return res.status(400).json({
+      error: "A vaccine ID or vaccine name is required.",
+    });
+  }
+
+  const client = await pool.connect();
+
   try {
-    const {
-      vaccine,
-      type,
-      quantity,
-      deviceId,
-    } = req.body || {};
+    await client.query("BEGIN");
 
-    /* -----------------------------------------------------
-       VALIDATION
-    ----------------------------------------------------- */
-
-    if (
-      !vaccine ||
-      !String(vaccine).trim() ||
-      !type ||
-      !["in", "out"].includes(type) ||
-      !quantity ||
-      Number(quantity) <= 0
-    ) {
-      return res.status(400).json({
-        error:
-          "vaccine, type and a positive quantity are required",
-      });
-    }
-
-    const qty = Number(quantity);
-    const vaccineName = String(vaccine).trim();
-
-    /* -----------------------------------------------------
-       CHECK STOCK FOR STOCK OUT
-    ----------------------------------------------------- */
-
-    if (type === "out") {
-      const stockResult = await pool.query(
-        `
-        SELECT
-          COALESCE(
-            SUM(
-              CASE
-                WHEN transaction_type = 'in'
-                  THEN quantity
-                ELSE -quantity
-              END
-            ),
-            0
-          ) AS available_stock
-        FROM inventory_transactions
-        WHERE LOWER(vaccine) = LOWER($1)
-        `,
-        [vaccineName]
-      );
-
-      const availableStock = Number(
-        stockResult.rows[0].available_stock
-      );
-
-      if (qty > availableStock) {
-        return res.status(400).json({
-          error: `Only ${availableStock} doses of ${vaccineName} are currently available.`,
-        });
-      }
-    }
-
-    /* -----------------------------------------------------
-       INSERT TRANSACTION
-       
-       IMPORTANT:
-       date_time is NOT supplied here.
-       PostgreSQL automatically uses:
-       DEFAULT CURRENT_TIMESTAMP
-    ----------------------------------------------------- */
-
-    const result = await pool.query(
-      `
-      INSERT INTO inventory_transactions (
-        vaccine,
-        transaction_type,
-        quantity,
-        device_id
-      )
-      VALUES ($1, $2, $3, $4)
-      RETURNING
-        id,
-        vaccine,
-        transaction_type AS type,
-        quantity AS qty,
-        date_time AS time,
-        device_id AS device,
-        created_at
-      `,
+    // Find and lock the vaccine profile
+    const vaccineResult = await client.query(
+      `SELECT id, name
+       FROM vaccine_profiles
+       WHERE is_active = TRUE
+         AND (
+           ($1::bigint IS NOT NULL AND id = $1)
+           OR
+           ($2::text IS NOT NULL AND
+             (LOWER(name) = LOWER($2) OR LOWER(code) = LOWER($2)))
+         )
+       LIMIT 1
+       FOR UPDATE`,
       [
-        vaccineName,
-        type,
-        qty,
-        deviceId || "VFR-2/8-Unit-A",
+        vaccineId ? Number(vaccineId) : null,
+        vaccine || null,
       ]
     );
 
-    res.status(201).json(result.rows[0]);
-  } catch (error) {
-    console.error("POST /api/inventory error:", error);
+    if (!vaccineResult.rowCount) {
+      await client.query("ROLLBACK");
 
-    res.status(500).json({
-      error: "Failed to save inventory transaction",
+      return res.status(404).json({
+        error: "Vaccine profile not found.",
+      });
+    }
+
+    const selected = vaccineResult.rows[0];
+
+    // Calculate current available stock
+    const stockResult = await client.query(
+      `SELECT COALESCE(
+         SUM(
+           CASE
+             WHEN transaction_type = 'in' THEN quantity
+             WHEN transaction_type = 'out' THEN -quantity
+           END
+         ),
+         0
+       ) AS available
+       FROM inventory_transactions
+       WHERE vaccine_id = $1`,
+      [selected.id]
+    );
+
+    const available = Number(stockResult.rows[0].available);
+
+    // Prevent stock from becoming negative
+    if (type === "out" && quantity > available) {
+      await client.query("ROLLBACK");
+
+      return res.status(400).json({
+        success: false,
+        error: `Insufficient stock. Only ${available} doses are available.`,
+      });
+    }
+
+    // Save transaction
+    const result = await client.query(
+      `INSERT INTO inventory_transactions
+         (vaccine_id, vaccine, transaction_type, quantity)
+       VALUES ($1, $2, $3, $4)
+       RETURNING
+         id,
+         vaccine_id AS "vaccineId",
+         vaccine,
+         quantity AS qty,
+         transaction_type AS type,
+         date_time AS time,
+         device_id AS device`,
+      [selected.id, selected.name, type, quantity]
+    );
+
+    await client.query("COMMIT");
+
+    return res.status(201).json({
+      success: true,
+      transaction: result.rows[0],
     });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error("POST inventory error:", error);
+
+    return res.status(500).json({
+      error: "Unable to save inventory transaction.",
+    });
+  } finally {
+    client.release();
   }
 });
 
+// DELETE /api/inventory/:id - Delete an inventory transaction
+router.delete("/:id", async (req, res) => {
+  const id = Number(req.params.id);
 
-/* =========================================================
-   NO DELETE ROUTE
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    return res.status(400).json({
+      error: "Invalid inventory record ID.",
+    });
+  }
 
-   Inventory records are permanent history/audit records.
-========================================================= */
+  try {
+    const result = await pool.query(
+      `DELETE FROM inventory_transactions
+       WHERE id = $1
+       RETURNING id`,
+      [id]
+    );
 
+    if (!result.rowCount) {
+      return res.status(404).json({
+        error: "Inventory record not found.",
+      });
+    }
+
+    return res.json({
+      success: true,
+      deletedId: result.rows[0].id,
+    });
+  } catch (error) {
+    console.error("DELETE inventory error:", error);
+
+    return res.status(500).json({
+      error: "Unable to delete inventory record.",
+    });
+  }
+});
 
 export default router;
