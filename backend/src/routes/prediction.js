@@ -18,7 +18,6 @@ const DEVICE_TIMEOUT_SECONDS = 30;
 // =========================================================
 
 router.get("/", async (req, res) => {
-
   try {
 
     // -----------------------------------------------------
@@ -57,15 +56,10 @@ router.get("/", async (req, res) => {
 
 
     if (sessionResult.rows.length === 0) {
-
       return res.status(409).json({
-
         error: "No active monitoring session found.",
-
         prediction_status: "NO_ACTIVE_SESSION"
-
       });
-
     }
 
 
@@ -102,6 +96,7 @@ router.get("/", async (req, res) => {
         cooling_level,
         control_mode,
         device_connected,
+        data_source,
         recorded_at
 
       FROM sensor_readings
@@ -122,19 +117,12 @@ router.get("/", async (req, res) => {
 
 
     if (historyResult.rows.length === 0) {
-
       return res.status(503).json({
-
         error: "No sensor readings available for this session.",
-
         prediction_status: "NO_SENSOR_DATA",
-
         vaccine: vaccineCode,
-
         session_id: sessionId
-
       });
-
     }
 
 
@@ -164,18 +152,14 @@ router.get("/", async (req, res) => {
       !Number.isFinite(insideTemp) ||
       !Number.isFinite(outsideTemp)
     ) {
-
       return res.status(500).json({
-
         error: "Invalid sensor temperature values."
-
       });
-
     }
 
 
     // -----------------------------------------------------
-    // 4. CHECK DEVICE STATUS
+    // 4. CHECK DEVICE AND READING STATUS
     // -----------------------------------------------------
 
     const recordedTime = new Date(
@@ -185,64 +169,57 @@ router.get("/", async (req, res) => {
     const ageInSeconds =
       (Date.now() - recordedTime) / 1000;
 
+
+    const isSimulated =
+      String(latest.data_source || "")
+        .toUpperCase() === "SIMULATED";
+
+
     const deviceOnline =
-      ageInSeconds >= 0 &&
-      ageInSeconds <= DEVICE_TIMEOUT_SECONDS &&
       latest.device_connected === true;
 
 
-    if (!deviceOnline) {
+    const readingFresh =
+      ageInSeconds >= 0 &&
+      ageInSeconds <= DEVICE_TIMEOUT_SECONDS;
 
+
+    // Fresh simulated readings are allowed for prediction.
+    // Real readings require device_connected = true.
+
+    const readingUsable =
+      readingFresh &&
+      (deviceOnline || isSimulated);
+
+
+    if (!readingUsable) {
       return res.json({
-
         current: null,
-
         temperature: null,
-
         data: [],
-
         min: null,
-
         max: null,
-
         risk: "unknown",
-
         coolingDecision: "OFF",
-
         coolingLevel: 0,
-
         peltier: false,
-
         futureTemperatures: [],
-
         future_temperatures: [],
-
         projected_min: null,
-
         projected_max: null,
-
         future_points: 0,
-
         trend: "UNKNOWN",
-
         mode: "DEVICE_OFFLINE",
-
         outsideTemperature: null,
-
         deviceConnected: false,
-
+        dataSource: latest.data_source || "UNKNOWN",
+        readingFresh: false,
         vaccine: vaccineCode,
-
         vaccineName: session.vaccine_name,
-
         session_id: sessionId,
-
         timestamp: latest.recorded_at,
-
         prediction_status: "DEVICE_OFFLINE"
-
       });
-
     }
 
 
@@ -251,7 +228,6 @@ router.get("/", async (req, res) => {
     // -----------------------------------------------------
 
     const history = rows.map((item) => ({
-
       timestamp: item.recorded_at,
 
       inside_temp: Number(
@@ -272,7 +248,6 @@ router.get("/", async (req, res) => {
           : Number(item.cooling_level),
 
       mode: item.control_mode || "ML_CONTROL"
-
     }));
 
 
@@ -297,31 +272,22 @@ router.get("/", async (req, res) => {
           },
 
           body: JSON.stringify({
-
             inside_temperature: insideTemp,
-
             outside_temperature: outsideTemp,
-
             vaccine: vaccineCode,
-
             session_id: sessionId,
-
             history
-
           })
-
         }
       );
 
 
       if (!response.ok) {
-
         const errorBody = await response.text();
 
         throw new Error(
           `ML API returned HTTP ${response.status}: ${errorBody}`
         );
-
       }
 
 
@@ -329,25 +295,19 @@ router.get("/", async (req, res) => {
 
 
       if (mlData.success === false) {
-
         throw new Error(
           mlData.error || "ML prediction failed"
         );
-
       }
 
 
       console.log("[ML] Prediction received:", {
-
         vaccine: vaccineCode,
-
         session_id: sessionId,
-
         prediction_status: mlData.prediction_status,
-
         future_points:
-          mlData.future_temperatures?.length || 0
-
+          mlData.future_temperatures?.length || 0,
+        data_source: latest.data_source
       });
 
 
@@ -372,18 +332,13 @@ router.get("/", async (req, res) => {
       let fallbackLevel = 1;
 
       if (insideTemp > vaccineMax) {
-
         fallbackLevel = 2;
-
       } else if (insideTemp < vaccineMin) {
-
         fallbackLevel = 0;
-
       }
 
 
       return res.json({
-
         current: insideTemp,
 
         temperature: insideTemp,
@@ -425,7 +380,13 @@ router.get("/", async (req, res) => {
 
         outsideTemperature: outsideTemp,
 
-        deviceConnected: true,
+        deviceConnected: deviceOnline,
+
+        dataSource: isSimulated
+          ? "SIMULATED"
+          : "ESP32",
+
+        readingFresh,
 
         vaccine: vaccineCode,
 
@@ -438,7 +399,6 @@ router.get("/", async (req, res) => {
         prediction_status: "ML_UNAVAILABLE",
 
         message: mlErrorMessage
-
       });
 
     }
@@ -463,13 +423,9 @@ router.get("/", async (req, res) => {
     // -----------------------------------------------------
 
     if (insideTemp > vaccineMax) {
-
       finalCoolingLevel = 2;
-
     } else if (insideTemp < vaccineMin) {
-
       finalCoolingLevel = 0;
-
     }
 
 
@@ -490,13 +446,11 @@ router.get("/", async (req, res) => {
     // -----------------------------------------------------
 
     const data = [
-
       {
         x: "Now",
         temp: insideTemp,
         forecast: insideTemp
       }
-
     ];
 
 
@@ -507,13 +461,9 @@ router.get("/", async (req, res) => {
           (index + 1) * samplingInterval;
 
         data.push({
-
           x: `+${secondsAhead}s`,
-
           temp: null,
-
           forecast: temperature
-
         });
 
       }
@@ -536,11 +486,8 @@ router.get("/", async (req, res) => {
 
 
     const allTemperatures = [
-
       insideTemp,
-
       ...futureTemperatures
-
     ];
 
 
@@ -565,10 +512,16 @@ router.get("/", async (req, res) => {
       insideTemp < vaccineMin ||
       insideTemp > vaccineMax
         ? "high"
-        : projectedMin !== null &&
-          projectedMin < vaccineMin ||
-          projectedMax !== null &&
-          projectedMax > vaccineMax
+        : (
+            (
+              projectedMin !== null &&
+              projectedMin < vaccineMin
+            ) ||
+            (
+              projectedMax !== null &&
+              projectedMax > vaccineMax
+            )
+          )
           ? "medium"
           : "low";
 
@@ -605,11 +558,19 @@ router.get("/", async (req, res) => {
 
       trend: mlData.trend || "UNKNOWN",
 
-      mode: mlData.mode || "ML_CONTROL",
+      mode: isSimulated
+        ? "SIMULATED_PREDICTION"
+        : (mlData.mode || "ML_CONTROL"),
 
       outsideTemperature: outsideTemp,
 
-      deviceConnected: true,
+      deviceConnected: deviceOnline,
+
+      dataSource: isSimulated
+        ? "SIMULATED"
+        : "ESP32",
+
+      readingFresh,
 
       vaccine: vaccineCode,
 
@@ -638,11 +599,8 @@ router.get("/", async (req, res) => {
 
 
     return res.status(500).json({
-
       error: "Unable to process prediction.",
-
       details: error.message
-
     });
 
   }
