@@ -472,7 +472,8 @@ async function handleVaccineConfirm(vaccine) {
 
   try {
     const API_BASE =
-      import.meta.env.VITE_API_URL || "http://localhost:4000";
+    import.meta.env.VITE_API_URL || "https://cold-chain-backend-8e6c.onrender.com";
+
 
     const response = await fetch(`${API_BASE}/api/sessions/start`, {
       method: "POST",
