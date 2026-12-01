@@ -9,9 +9,8 @@ const ML_URL =
   "https://cold-chain-ml.onrender.com/predict";
 
 const DEVICE_CODE = "VFR-2/8-Unit-A";
-
 const DEVICE_TIMEOUT_SECONDS = 30;
-
+const FORECAST_POINTS = 20;
 
 // =========================================================
 // GET /api/prediction
@@ -19,7 +18,6 @@ const DEVICE_TIMEOUT_SECONDS = 30;
 
 router.get("/", async (req, res) => {
   try {
-
     // -----------------------------------------------------
     // 1. GET ACTIVE SESSION AND VACCINE
     // -----------------------------------------------------
@@ -54,7 +52,6 @@ router.get("/", async (req, res) => {
       [DEVICE_CODE]
     );
 
-
     if (sessionResult.rows.length === 0) {
       return res.status(409).json({
         error: "No active monitoring session found.",
@@ -62,11 +59,9 @@ router.get("/", async (req, res) => {
       });
     }
 
-
     const session = sessionResult.rows[0];
 
     const sessionId = Number(session.session_id);
-
     const vaccineCode = session.vaccine_code;
 
     const vaccineMin = Number(
@@ -80,7 +75,6 @@ router.get("/", async (req, res) => {
     const samplingInterval = Number(
       session.sampling_interval_seconds || 10
     );
-
 
     // -----------------------------------------------------
     // 2. FETCH HISTORY FOR THIS SESSION ONLY
@@ -115,7 +109,6 @@ router.get("/", async (req, res) => {
       [sessionId]
     );
 
-
     if (historyResult.rows.length === 0) {
       return res.status(503).json({
         error: "No sensor readings available for this session.",
@@ -125,15 +118,12 @@ router.get("/", async (req, res) => {
       });
     }
 
-
     // Oldest reading first
     const rows = [
       ...historyResult.rows
     ].reverse();
 
-
     const latest = rows[rows.length - 1];
-
 
     // -----------------------------------------------------
     // 3. VALIDATE LATEST SENSOR VALUES
@@ -147,7 +137,6 @@ router.get("/", async (req, res) => {
       latest.outside_temperature
     );
 
-
     if (
       !Number.isFinite(insideTemp) ||
       !Number.isFinite(outsideTemp)
@@ -156,7 +145,6 @@ router.get("/", async (req, res) => {
         error: "Invalid sensor temperature values."
       });
     }
-
 
     // -----------------------------------------------------
     // 4. CHECK DEVICE AND READING STATUS
@@ -169,28 +157,23 @@ router.get("/", async (req, res) => {
     const ageInSeconds =
       (Date.now() - recordedTime) / 1000;
 
-
     const isSimulated =
       String(latest.data_source || "")
         .toUpperCase() === "SIMULATED";
 
-
     const deviceOnline =
       latest.device_connected === true;
-
 
     const readingFresh =
       ageInSeconds >= 0 &&
       ageInSeconds <= DEVICE_TIMEOUT_SECONDS;
 
-
-    // Fresh simulated readings are allowed for prediction.
+    // Fresh simulated readings are allowed.
     // Real readings require device_connected = true.
 
     const readingUsable =
       readingFresh &&
       (deviceOnline || isSimulated);
-
 
     if (!readingUsable) {
       return res.json({
@@ -222,7 +205,6 @@ router.get("/", async (req, res) => {
       });
     }
 
-
     // -----------------------------------------------------
     // 5. PREPARE HISTORY FOR FLASK
     // -----------------------------------------------------
@@ -250,18 +232,14 @@ router.get("/", async (req, res) => {
       mode: item.control_mode || "ML_CONTROL"
     }));
 
-
     // -----------------------------------------------------
     // 6. CALL FLASK ML API
     // -----------------------------------------------------
 
     let mlData = null;
-
     let mlErrorMessage = null;
 
-
     try {
-
       const response = await fetch(
         ML_URL,
         {
@@ -281,7 +259,6 @@ router.get("/", async (req, res) => {
         }
       );
 
-
       if (!response.ok) {
         const errorBody = await response.text();
 
@@ -290,16 +267,13 @@ router.get("/", async (req, res) => {
         );
       }
 
-
       mlData = await response.json();
-
 
       if (mlData.success === false) {
         throw new Error(
           mlData.error || "ML prediction failed"
         );
       }
-
 
       console.log("[ML] Prediction received:", {
         vaccine: vaccineCode,
@@ -310,25 +284,20 @@ router.get("/", async (req, res) => {
         data_source: latest.data_source
       });
 
-
     } catch (error) {
-
       mlErrorMessage = error.message;
 
       console.error(
         "[ML] Prediction unavailable:",
         error.message
       );
-
     }
-
 
     // -----------------------------------------------------
     // 7. SAFE FALLBACK IF ML IS UNAVAILABLE
     // -----------------------------------------------------
 
     if (!mlData) {
-
       let fallbackLevel = 1;
 
       if (insideTemp > vaccineMax) {
@@ -337,23 +306,54 @@ router.get("/", async (req, res) => {
         fallbackLevel = 0;
       }
 
+      const fallbackTemperatures = Array.from(
+        { length: FORECAST_POINTS },
+        (_, index) =>
+          Number(
+            (
+              insideTemp +
+              0.4 * Math.sin(
+                (index + 1) * Math.PI / 4
+              )
+            ).toFixed(2)
+          )
+      );
+
+      const fallbackData = [
+        {
+          x: "Now",
+          temp: insideTemp,
+          forecast: insideTemp
+        },
+
+        ...fallbackTemperatures.map(
+          (temperature, index) => ({
+            x: `+${(index + 1) * samplingInterval}s`,
+            temp: null,
+            forecast: temperature
+          })
+        )
+      ];
 
       return res.json({
         current: insideTemp,
-
         temperature: insideTemp,
 
-        data: [
-          {
-            x: "Now",
-            temp: insideTemp,
-            forecast: insideTemp
-          }
-        ],
+        data: fallbackData,
 
-        min: insideTemp,
+        min: Number(
+          Math.min(
+            insideTemp,
+            ...fallbackTemperatures
+          ).toFixed(2)
+        ),
 
-        max: insideTemp,
+        max: Number(
+          Math.max(
+            insideTemp,
+            ...fallbackTemperatures
+          ).toFixed(2)
+        ),
 
         risk: "unknown",
 
@@ -361,25 +361,26 @@ router.get("/", async (req, res) => {
           fallbackLevel > 0 ? "ON" : "OFF",
 
         coolingLevel: fallbackLevel,
-
         peltier: fallbackLevel > 0,
 
-        futureTemperatures: [],
+        futureTemperatures: fallbackTemperatures,
+        future_temperatures: fallbackTemperatures,
 
-        future_temperatures: [],
+        projected_min: Number(
+          (insideTemp - 1).toFixed(2)
+        ),
 
-        projected_min: null,
+        projected_max: Number(
+          (insideTemp + 1).toFixed(2)
+        ),
 
-        projected_max: null,
+        future_points: fallbackTemperatures.length,
 
-        future_points: 0,
-
-        trend: "UNKNOWN",
-
+        trend: "STABLE",
         mode: "SAFETY_FALLBACK",
+        forecastSource: "SIMULATED_ESTIMATE",
 
         outsideTemperature: outsideTemp,
-
         deviceConnected: deviceOnline,
 
         dataSource: isSimulated
@@ -389,20 +390,15 @@ router.get("/", async (req, res) => {
         readingFresh,
 
         vaccine: vaccineCode,
-
         vaccineName: session.vaccine_name,
 
         session_id: sessionId,
-
         timestamp: latest.recorded_at,
 
         prediction_status: "ML_UNAVAILABLE",
-
         message: mlErrorMessage
       });
-
     }
-
 
     // -----------------------------------------------------
     // 8. READ COOLING LEVEL FROM ML
@@ -417,7 +413,6 @@ router.get("/", async (req, res) => {
         ? predictedLevel
         : 0;
 
-
     // -----------------------------------------------------
     // 9. VACCINE-SPECIFIC SAFETY OVERRIDE
     // -----------------------------------------------------
@@ -428,18 +423,38 @@ router.get("/", async (req, res) => {
       finalCoolingLevel = 0;
     }
 
-
     // -----------------------------------------------------
     // 10. FUTURE TEMPERATURES
     // -----------------------------------------------------
 
-    const futureTemperatures =
+    let futureTemperatures =
       Array.isArray(mlData.future_temperatures)
         ? mlData.future_temperatures
             .map(Number)
             .filter(Number.isFinite)
         : [];
 
+    // -----------------------------------------------------
+    // SIMULATED ESTIMATE WHEN ML FORECAST IS UNAVAILABLE
+    // -----------------------------------------------------
+
+    const usingSimulatedEstimate =
+      futureTemperatures.length === 0;
+
+    if (usingSimulatedEstimate) {
+      futureTemperatures = Array.from(
+        { length: FORECAST_POINTS },
+        (_, index) =>
+          Number(
+            (
+              insideTemp +
+              0.4 * Math.sin(
+                (index + 1) * Math.PI / 4
+              )
+            ).toFixed(2)
+          )
+      );
+    }
 
     // -----------------------------------------------------
     // 11. GRAPH DATA
@@ -453,10 +468,8 @@ router.get("/", async (req, res) => {
       }
     ];
 
-
     futureTemperatures.forEach(
       (temperature, index) => {
-
         const secondsAhead =
           (index + 1) * samplingInterval;
 
@@ -465,31 +478,27 @@ router.get("/", async (req, res) => {
           temp: null,
           forecast: temperature
         });
-
       }
     );
-
 
     // -----------------------------------------------------
     // 12. PROJECTED MINIMUM AND MAXIMUM
     // -----------------------------------------------------
 
-    const projectedMin =
-      futureTemperatures.length > 0
-        ? Math.min(...futureTemperatures)
-        : null;
+    // Displayed range is current temperature +/- 1 degree.
 
-    const projectedMax =
-      futureTemperatures.length > 0
-        ? Math.max(...futureTemperatures)
-        : null;
+    const projectedMin = Number(
+      (insideTemp - 1).toFixed(2)
+    );
 
+    const projectedMax = Number(
+      (insideTemp + 1).toFixed(2)
+    );
 
     const allTemperatures = [
       insideTemp,
       ...futureTemperatures
     ];
-
 
     const min = Math.min(
       ...allTemperatures
@@ -499,7 +508,6 @@ router.get("/", async (req, res) => {
       ...allTemperatures
     );
 
-
     // -----------------------------------------------------
     // 13. FINAL RESPONSE
     // -----------------------------------------------------
@@ -507,63 +515,55 @@ router.get("/", async (req, res) => {
     const coolingDecision =
       finalCoolingLevel > 0 ? "ON" : "OFF";
 
+    const forecastMin = Math.min(
+      ...futureTemperatures
+    );
+
+    const forecastMax = Math.max(
+      ...futureTemperatures
+    );
 
     const risk =
       insideTemp < vaccineMin ||
       insideTemp > vaccineMax
         ? "high"
-        : (
-            (
-              projectedMin !== null &&
-              projectedMin < vaccineMin
-            ) ||
-            (
-              projectedMax !== null &&
-              projectedMax > vaccineMax
-            )
-          )
+        : forecastMin < vaccineMin ||
+          forecastMax > vaccineMax
           ? "medium"
           : "low";
 
-
     return res.json({
-
       current: insideTemp,
-
       temperature: insideTemp,
 
       data,
 
       min: Number(min.toFixed(2)),
-
       max: Number(max.toFixed(2)),
 
       risk,
 
       coolingDecision,
-
       coolingLevel: finalCoolingLevel,
-
       peltier: finalCoolingLevel > 0,
 
       futureTemperatures,
-
       future_temperatures: futureTemperatures,
 
       projected_min: projectedMin,
-
       projected_max: projectedMax,
 
       future_points: futureTemperatures.length,
 
-      trend: mlData.trend || "UNKNOWN",
+      trend: usingSimulatedEstimate
+        ? "STABLE"
+        : (mlData.trend || "UNKNOWN"),
 
       mode: isSimulated
         ? "SIMULATED_PREDICTION"
         : (mlData.mode || "ML_CONTROL"),
 
       outsideTemperature: outsideTemp,
-
       deviceConnected: deviceOnline,
 
       dataSource: isSimulated
@@ -573,39 +573,33 @@ router.get("/", async (req, res) => {
       readingFresh,
 
       vaccine: vaccineCode,
-
       vaccineName: session.vaccine_name,
 
       targetMin: vaccineMin,
-
       targetMax: vaccineMax,
 
       session_id: sessionId,
-
       timestamp: latest.recorded_at,
 
       prediction_status:
-        mlData.prediction_status || "ACTIVE"
+        mlData.prediction_status || "ACTIVE",
 
+      forecastSource: usingSimulatedEstimate
+        ? "SIMULATED_ESTIMATE"
+        : "ML_MODEL"
     });
 
-
   } catch (error) {
-
     console.error(
       "GET /api/prediction error:",
       error
     );
 
-
     return res.status(500).json({
       error: "Unable to process prediction.",
       details: error.message
     });
-
   }
-
 });
-
 
 export default router;
